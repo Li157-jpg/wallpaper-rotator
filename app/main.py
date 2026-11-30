@@ -24,9 +24,9 @@ from PySide6.QtWidgets import (
     QScrollArea, QStackedWidget, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
-                      configure_dpi, load_json, normalize_display, open_frame, rotate_once, save_json,
-                      scan_images, screen_size)
+from rotation import (DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VERSION,
+                      configure_dpi, import_images, load_json, normalize_display, open_frame,
+                      rotate_once, save_json, scan_library, screen_size)
 
 STYLESHEET = """
 QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
@@ -222,10 +222,12 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = DEFAULTS | load_json(SETTINGS, {})
+        self.settings.pop("folder", None)
         self.settings["display"] = normalize_display(self.settings["display"])
         self.current = load_json(STATE, {}).get("current")
         self.selected = None
         self.pending = False
+        self.importing = False
         self.closing = False
         self.deadline = None
         self.preview_token = 0
@@ -310,7 +312,7 @@ class Window(QMainWindow):
         page = QWidget()
         outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19), 12)
         heading = QHBoxLayout()
-        heading.addWidget(label("图片库", "title"))
+        heading.addWidget(label("壁纸库", "title"))
         self.count = label("", "muted")
         heading.addWidget(self.count)
         heading.addStretch()
@@ -318,7 +320,8 @@ class Window(QMainWindow):
         self.preview_button.hide()
         heading.addWidget(self.preview_button)
         heading.addWidget(button("刷新", self.refresh_library))
-        heading.addWidget(button("选择文件夹", self.choose_folder))
+        self.import_button = button("导入图片", self.choose_import, accent=True)
+        heading.addWidget(self.import_button)
         outer.addLayout(heading)
 
         self.library_content = QHBoxLayout()
@@ -334,7 +337,7 @@ class Window(QMainWindow):
         self.gallery.setGridSize(QSize(178, 143))
         self.gallery.setUniformItemSizes(True)
         self.gallery.selectionModel().currentChanged.connect(self.select_path)
-        self.empty = label("选择一个本地图片文件夹开始浏览。", "muted")
+        self.empty = label("壁纸库为空。点击「导入图片」选择要加入的图片。", "muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.gallery_stack = QStackedWidget()
         self.gallery_stack.addWidget(self.gallery)
@@ -385,12 +388,6 @@ class Window(QMainWindow):
         panel = QFrame(objectName="panel")
         panel.setMaximumWidth(560)
         fields = layout_for(panel, QVBoxLayout, (20, 18, 20, 18), 9)
-        fields.addWidget(label("图片文件夹", "section"))
-        self.folder_label = label(self.settings["folder"] or "尚未选择", "muted")
-        self.folder_label.setWordWrap(True)
-        fields.addWidget(self.folder_label)
-        fields.addWidget(button("选择文件夹", self.choose_folder),
-                         alignment=Qt.AlignmentFlag.AlignLeft)
         for title, key, choices in (("轮换方式", "mode", MODES),
                                     ("显示方式", "display", DISPLAYS)):
             fields.addSpacing(7)
@@ -467,7 +464,7 @@ class Window(QMainWindow):
 
     def request_exit(self):
         self.closing = True
-        if not self.pending:
+        if not self.pending and not self.importing:
             self.finish_exit()
 
     def finish_exit(self):
@@ -507,30 +504,39 @@ class Window(QMainWindow):
             save_json(SETTINGS, self.settings)
         except OSError as error:
             self.report(f"设置未保存：{error}")
-        if key in ("running", "minutes", "folder"):
+        if key in ("running", "minutes"):
             self.reset_deadline()
 
-    def choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹", self.settings["folder"])
-        if folder:
-            self.set_option("folder", folder)
-            self.folder_label.setText(folder)
-            self.refresh_library()
+    def choose_import(self):
+        if self.importing or self.closing:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择图片来源文件夹", self.settings["import_folder"])
+        if not folder:
+            return
+        patterns = " ".join(f"*{extension}" for extension in sorted(FORMATS))
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择要加入壁纸库的图片", folder, f"图片 ({patterns})")
+        if files:
+            self.set_option("import_folder", folder)
+            self.importing = True
+            self.import_button.setEnabled(False)
+            self.report("正在复制图片到壁纸库…")
+            self.submit(self.rotation_worker, "import", None, import_images, folder, files)
 
     def refresh_library(self):
         try:
-            folder = self.settings["folder"]
-            paths = scan_images(folder) if folder else []
+            paths = scan_library()
         except OSError as error:
             self.report(f"无法读取目录：{error}")
             paths = []
         self.cache.clear()
         self.model.replace(paths)
         self.gallery_stack.setCurrentIndex(0 if paths else 1)
-        self.empty.setText("此目录没有支持的图片。" if self.settings["folder"]
-                           else "选择一个本地图片文件夹开始浏览。")
         self.count.setText(f"{len(paths)} 张")
         self.show_current()
+        if not self.pending and (self.deadline is None or not paths):
+            self.reset_deadline()
 
     def current_path(self):
         return Path(self.current["original"]) if self.current else None
@@ -616,6 +622,21 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "import":
+            self.importing = False
+            self.import_button.setEnabled(True)
+            try:
+                imported, skipped = future.result()
+                self.refresh_library()
+                summary = f"已导入 {len(imported)} 张图片"
+                if skipped:
+                    summary += f"，跳过 {len(skipped)} 张\n" + "\n".join(skipped)
+                self.report(summary)
+            except Exception as error:
+                self.report(f"导入失败：{error}")
+            if self.closing and not self.pending:
+                self.finish_exit()
+            return
         if kind == "thumbnail":
             self.inflight.discard(key)
             try:
@@ -652,7 +673,7 @@ class Window(QMainWindow):
             self.report(warning or ("已更换壁纸" + (f"，跳过 {len(skipped)} 张" if skipped else "")))
         except Exception as error:
             self.report(str(error))
-        if self.closing:
+        if self.closing and not self.importing:
             self.finish_exit()
         else:
             self.reset_deadline()
@@ -664,10 +685,10 @@ class Window(QMainWindow):
     def change(self, checked=False, selected=None):
         if self.pending or self.closing:
             return
-        if not self.settings["folder"]:
+        if not self.model.paths:
             self.restore_window()
-            self.show_page(1)
-            self.report("请先选择图片文件夹。")
+            self.show_page(0)
+            self.report("壁纸库为空，请先导入图片。")
             return
         self.pending = True
         self.deadline = None
@@ -678,13 +699,13 @@ class Window(QMainWindow):
 
     def reset_deadline(self):
         self.deadline = (time.monotonic() + self.settings["minutes"] * 60
-                         if self.settings["running"] and self.settings["folder"] else None)
+                         if self.settings["running"] and self.model.paths else None)
 
     def toggle_running(self):
-        if not self.settings["folder"]:
+        if not self.settings["running"] and not self.model.paths:
             self.restore_window()
-            self.show_page(1)
-            self.report("请先选择图片文件夹。")
+            self.show_page(0)
+            self.report("壁纸库为空，请先导入图片。")
             return
         self.set_option("running", not self.settings["running"])
         self.tick()

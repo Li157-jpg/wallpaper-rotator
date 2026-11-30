@@ -4,25 +4,27 @@ import json
 import os
 import random
 import re
+import shutil
 from contextlib import contextmanager
 from ctypes import wintypes
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.14"
+VERSION = "V0.15"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
+LIBRARY = DATA / "library"
 CACHE = Path(__file__).resolve().parents[1] / "cache"
 # Bump this when the rendered pixels change, including changes to the blur algorithm.
 CACHE_FORMAT_VERSION = 2
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
 DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变")
-DEFAULTS = dict(folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
+DEFAULTS = dict(import_folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
                 running=False, collapsed=False)
 MAX_PIXELS = 50_000_000
 IMAGE_ERRORS = (UnidentifiedImageError, Image.DecompressionBombError, OSError,
@@ -64,6 +66,43 @@ def scan_images(folder):
     return sorted((path for path in Path(folder).iterdir()
                    if path.suffix.lower() in FORMATS and path.is_file()),
                   key=natural_key)
+
+
+def scan_library():
+    try:
+        return scan_images(LIBRARY)
+    except FileNotFoundError:
+        return []
+
+
+def import_images(folder, selected):
+    folder = Path(folder).resolve()
+    LIBRARY.mkdir(parents=True, exist_ok=True)
+    if folder == LIBRARY.resolve():
+        raise ValueError("请选择壁纸库以外的来源文件夹")
+    imported, skipped = [], []
+    with TemporaryDirectory(prefix=".import-", dir=LIBRARY) as staging:
+        for source in dict.fromkeys(map(Path, selected)):
+            try:
+                if source.resolve().parent != folder or source.suffix.lower() not in FORMATS:
+                    raise ValueError("请选择来源文件夹中受支持的图片")
+                temporary = Path(staging) / source.name
+                shutil.copy2(source, temporary)
+                with open_frame(temporary):
+                    pass
+                destination = LIBRARY / source.name
+                suffix = 2
+                while True:
+                    try:
+                        temporary.rename(destination)
+                        break
+                    except FileExistsError:
+                        destination = LIBRARY / f"{source.stem} ({suffix}){source.suffix}"
+                        suffix += 1
+                imported.append(destination)
+            except IMAGE_ERRORS as error:
+                skipped.append(f"{source.name}: {error}")
+    return imported, skipped
 
 
 def open_frame(path, max_size=None):
@@ -247,17 +286,15 @@ def candidate_order(names, mode, record):
 
 
 def rotate_once(settings, selected=None):
-    if not settings["folder"]:
-        raise ValueError("请先选择图片文件夹")
-    folder = Path(settings["folder"]).resolve()
+    folder = LIBRARY.resolve()
     mode = settings["mode"]
     with rotation_lock():
         state = load_json(STATE, {"folders": {}})
         key = os.path.normcase(str(folder))
         record = state["folders"].get(key, {})
-        paths = {path.name: path for path in scan_images(folder)}
+        paths = {path.name: path for path in scan_library()}
         if not paths:
-            raise ValueError("文件夹中没有支持的图片")
+            raise ValueError("壁纸库为空，请先导入图片")
         if selected and (selected.parent.resolve() != folder or selected.name not in paths):
             raise ValueError("所选图片已经不在当前图片库中")
         order, pending = candidate_order(list(paths), mode, record)
