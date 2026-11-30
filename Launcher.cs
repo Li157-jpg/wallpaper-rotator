@@ -1,10 +1,62 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 internal static class Launcher
 {
+    private const string Title = "壁纸轮换器 V0.12";
+    private const string MutexName = @"Local\WallpaperRotator.Application";
+    private const string ActivateName = @"Local\WallpaperRotator.Activate";
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string title);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint processId);
+
+    private static bool ActivateExistingWindow()
+    {
+        using (Mutex mutex = OpenInstanceMutex())
+        {
+            if (mutex == null)
+                return false;
+            try
+            {
+                if (mutex.WaitOne(0))
+                {
+                    mutex.ReleaseMutex();
+                    return false;
+                }
+            }
+            catch (AbandonedMutexException)
+            {
+                mutex.ReleaseMutex();
+                return false;
+            }
+
+            using (EventWaitHandle activation = EventWaitHandle.OpenExisting(ActivateName))
+            {
+                IntPtr window = FindWindow(null, Title);
+                uint processId;
+                if (window != IntPtr.Zero && GetWindowThreadProcessId(window, out processId) != 0)
+                    AllowSetForegroundWindow(processId);
+                return activation.Set();
+            }
+        }
+    }
+
+    private static Mutex OpenInstanceMutex()
+    {
+        Mutex mutex;
+        return Mutex.TryOpenExisting(MutexName, out mutex) ? mutex : null;
+    }
+
     [STAThread]
     private static void Main()
     {
@@ -16,6 +68,9 @@ internal static class Launcher
 
         try
         {
+            if (ActivateExistingWindow())
+                return;
+
             if (!File.Exists(script))
                 throw new FileNotFoundException("找不到 app\\main.py。");
 
@@ -39,7 +94,7 @@ internal static class Launcher
         }
         catch (Exception error)
         {
-            MessageBox.Show(error.Message, "壁纸轮换器 V0.11",
+            MessageBox.Show(error.Message, Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }

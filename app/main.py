@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from instance import SingleInstance
+
 vendor = Path(__file__).parent / "vendor"
 if vendor.is_dir():
     sys.path.insert(0, str(vendor))
@@ -454,6 +456,9 @@ class Window(QMainWindow):
             self.hide()
 
     def closeEvent(self, event):
+        if self.closing:
+            event.accept()
+            return
         event.ignore()
         self.preview_dialog.hide()
         if self.tray.isVisible():
@@ -699,7 +704,7 @@ class Window(QMainWindow):
             self.status.setText("已暂停")
 
 
-def main():
+def run_window(instance):
     DATA.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[
         RotatingFileHandler(DATA / "app.log", maxBytes=512_000, backupCount=1, encoding="utf-8")
@@ -713,12 +718,27 @@ def main():
     app.setStyleSheet(STYLESHEET)
     try:
         window = Window()
+        activation_timer = QTimer(window, interval=150)
+
+        def restore_if_requested():
+            if instance.activation_requested() and not window.closing:
+                window.restore_window()
+
+        activation_timer.timeout.connect(restore_if_requested)
+        activation_timer.start()
         window.show()
         return app.exec()
     except Exception as error:
         logging.exception("应用启动失败")
         QMessageBox.critical(None, f"壁纸轮换器 {VERSION}", str(error))
         return 1
+
+
+def main():
+    with SingleInstance() as instance:
+        if not instance.primary:
+            return 0
+        return run_window(instance)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/app/vendor/
+/runtime/
+/.venv/
+/.env
+*.log

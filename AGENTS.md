@@ -9,6 +9,7 @@
 ## 代码入口
 
 - `app/main.py` 使用 PySide6 Qt Widgets，负责可收起侧栏、图片网格、预览、设置、轮换计时和系统托盘。图片解码和换图在工作线程执行。
+- `app/instance.py` 使用 Windows 会话内的命名互斥量与事件保持单实例。启动器直接给已有程序发恢复窗口的信号。命名对象名称跨版本沿用，须与 `Launcher.cs` 一致。
 - `app/rotation.py` 负责扫描、选图、图片转换、渐变、缓存与 Windows 壁纸 API 调用。应用版本常量也在这里。
 - `Launcher.cs` 编译为 `WallpaperRotator.exe`。EXE 只负责启动旁边目录里的 Python 应用，优先使用 `runtime\pythonw.exe`，其次查找本机 Python。
 - 依赖见 `requirements.txt`。`app/vendor` 可保存本地随附的依赖。设置、状态、缓存和日志存放在 `%LOCALAPPDATA%\WallpaperRotator`。
@@ -19,6 +20,8 @@
 
 ## 版本发布
 
-每次更新使用带版本号的目录，例如 `WallpaperRotator-V0.11`。新版本更新应用版本常量、启动器中的版本、README 标题和 `VERSION_HISTORY.txt`。启动器源码变更后重新编译 EXE。保留已发布的旧版目录。
+每次更新使用带版本号的目录，例如 `WallpaperRotator-V0.12`。新版本更新应用版本常量、启动器中的版本、README 标题和 `VERSION_HISTORY.txt`。启动器源码变更后重新编译 EXE。
+
+本项目通过 GitHub 的 `main` 与版本标签保存历史。后续每次发布时，提交代码与版本记录、推送 `main` 和当版标签，再确认远端可见。本地只保留最新的版本目录，旧版通过 Git 标签找回。将仓库元数据随最新项目目录保留，后续更新沿用同一个 Git 仓库。Python 环境、已安装的依赖和用户配置留在本地。
 
 验证时覆盖受影响的轮换模式、格式筛选、预览与实际应用的区别、定时和托盘流程。用模拟接口验证换图时，交付说明注明真实桌面换图和托盘交互是否已验证。
