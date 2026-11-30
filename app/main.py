@@ -21,12 +21,12 @@ from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPat
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
-    QScrollArea, QStackedWidget, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from rotation import (DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VERSION,
-                      configure_dpi, import_images, load_json, normalize_display, open_frame,
-                      rotate_once, save_json, scan_library, screen_size)
+from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
+                      change_imports, configure_dpi, load_json, normalize_display, open_frame,
+                      rotate_once, save_json, scan_import_folder, scan_library, screen_size)
 
 STYLESHEET = """
 QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
@@ -129,9 +129,10 @@ class GalleryModel(QAbstractListModel):
     PathRole = Qt.ItemDataRole.UserRole + 1
     ActiveRole = Qt.ItemDataRole.UserRole + 2
 
-    def __init__(self, window):
+    def __init__(self, window, is_source=False):
         super().__init__(window)
         self.window = window
+        self.is_source = is_source
         self.paths = []
         self.rows = {}
 
@@ -153,6 +154,8 @@ class GalleryModel(QAbstractListModel):
         if role == self.PathRole:
             return path
         if role == self.ActiveRole:
+            if self.is_source:
+                return path in self.window.starred_sources
             return path == self.window.current_path()
         return None
 
@@ -162,18 +165,23 @@ class GalleryModel(QAbstractListModel):
             self.dataChanged.emit(index, index, [])
 
 
+def star_rect(rect):
+    return QRectF(rect.right() - 43, rect.top() + 14, 28, 28)
+
+
 class CardDelegate(QStyledItemDelegate):
-    def __init__(self, window):
-        super().__init__(window)
+    def __init__(self, window, view):
+        super().__init__(view)
         self.window = window
+        self.view = view
 
     def sizeHint(self, option, index):
-        return self.window.gallery.gridSize()
+        return self.view.gridSize()
 
     def paint(self, painter, option, index):
         path = index.data(GalleryModel.PathRole)
         active = index.data(GalleryModel.ActiveRole)
-        selected = index == self.window.gallery.currentIndex()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
         rect = QRectF(option.rect.adjusted(4, 4, -4, -4))
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -197,7 +205,17 @@ class CardDelegate(QStyledItemDelegate):
         painter.drawText(caption, Qt.AlignmentFlag.AlignVCenter,
                          option.fontMetrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle,
                                                        int(caption.width())))
-        if active:
+        if self.view.stars:
+            circle = star_rect(option.rect)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#fff0c4" if active else "#ffffff"))
+            painter.drawEllipse(circle)
+            painter.setPen(QColor("#8b5200" if active else "#52657f"))
+            font = painter.font()
+            font.setPixelSize(18)
+            painter.setFont(font)
+            painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, "★" if active else "☆")
+        elif active:
             pill = QRectF(cover.left() + 5, cover.top() + 5, 66, 23)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#174da4"))
@@ -208,6 +226,39 @@ class CardDelegate(QStyledItemDelegate):
 
 
 class GalleryView(QListView):
+    star_clicked = Signal(object)
+
+    def __init__(self, stars=False):
+        super().__init__()
+        self.stars = stars
+
+    def star_index(self, event):
+        index = self.indexAt(event.position().toPoint())
+        if (self.stars and event.button() == Qt.MouseButton.LeftButton and index.isValid()
+                and star_rect(self.visualRect(index)).contains(event.position())):
+            return index
+        return QModelIndex()
+
+    def mousePressEvent(self, event):
+        if self.star_index(event).isValid():
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        index = self.star_index(event)
+        if index.isValid():
+            self.star_clicked.emit(index.data(GalleryModel.PathRole))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.star_index(event).isValid():
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = self.viewport().width()
@@ -228,6 +279,10 @@ class Window(QMainWindow):
         self.selected = None
         self.pending = False
         self.importing = False
+        self.source_loading = False
+        self.source_scan = 0
+        self.source_preview = 0
+        self.starred_sources = set()
         self.closing = False
         self.deadline = None
         self.preview_token = 0
@@ -245,6 +300,7 @@ class Window(QMainWindow):
         self.init_tray()
         self.thumbnail_retry = QTimer(self, interval=40, singleShot=True)
         self.thumbnail_retry.timeout.connect(self.gallery.viewport().update)
+        self.thumbnail_retry.timeout.connect(self.source_gallery.viewport().update)
         self.clock = QTimer(self, interval=250)
         self.clock.timeout.connect(self.tick)
         self.refresh_library()
@@ -252,6 +308,8 @@ class Window(QMainWindow):
         self.reset_deadline()
         self.clock.start()
         self.tick()
+        if self.settings["import_folder"]:
+            self.load_sources()
 
     def build(self):
         central = QWidget()
@@ -326,16 +384,8 @@ class Window(QMainWindow):
 
         self.library_content = QHBoxLayout()
         self.library_content.setSpacing(14)
-        self.gallery = GalleryView()
         self.model = GalleryModel(self)
-        self.gallery.setModel(self.model)
-        self.gallery.setItemDelegate(CardDelegate(self))
-        self.gallery.setViewMode(QListView.ViewMode.IconMode)
-        self.gallery.setMovement(QListView.Movement.Static)
-        self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
-        self.gallery.setLayoutMode(QListView.LayoutMode.Batched)
-        self.gallery.setGridSize(QSize(178, 143))
-        self.gallery.setUniformItemSizes(True)
+        self.gallery = self.make_gallery(self.model)
         self.gallery.selectionModel().currentChanged.connect(self.select_path)
         self.empty = label("壁纸库为空。点击「导入图片」选择要加入的图片。", "muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -375,12 +425,23 @@ class Window(QMainWindow):
         self.compact = False
         return page
 
+    def make_gallery(self, model):
+        view = GalleryView(stars=model.is_source)
+        view.setModel(model)
+        view.setItemDelegate(CardDelegate(self, view))
+        view.setViewMode(QListView.ViewMode.IconMode)
+        view.setMovement(QListView.Movement.Static)
+        view.setResizeMode(QListView.ResizeMode.Adjust)
+        view.setLayoutMode(QListView.LayoutMode.Batched)
+        view.setGridSize(QSize(178, 143))
+        view.setUniformItemSizes(True)
+        return view
+
     def build_import(self):
         page = QWidget()
         outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19))
         outer.addWidget(label("导入图片", "title"))
         panel = QFrame(objectName="panel")
-        panel.setMaximumWidth(640)
         fields = layout_for(panel, QVBoxLayout, (20, 18, 20, 18), 12)
         fields.addWidget(label("来源文件夹", "section"))
         folder_row = QHBoxLayout()
@@ -390,14 +451,30 @@ class Window(QMainWindow):
         self.import_folder_button = button("选择文件夹", self.choose_import_folder)
         folder_row.addWidget(self.import_folder_button)
         fields.addLayout(folder_row)
-        self.import_button = button("选择图片并导入", self.choose_import, accent=True)
-        self.import_button.setEnabled(bool(self.settings["import_folder"]))
+        self.import_button = button("加入壁纸库", self.add_selection, accent=True)
+        self.import_button.setEnabled(False)
         fields.addWidget(self.import_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        hint = label("可一次选择多张图片。程序会复制所选图片，原文件保留原样。", "muted")
+        hint = label("Ctrl 可多选，双击查看大图，点击星标可直接加入或移出壁纸库。", "muted")
         hint.setWordWrap(True)
         fields.addWidget(hint)
         outer.addWidget(panel)
-        outer.addStretch()
+        self.source_model = GalleryModel(self, is_source=True)
+        self.source_gallery = self.make_gallery(self.source_model)
+        self.source_gallery.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
+        self.source_gallery.selectionModel().selectionChanged.connect(self.update_import_button)
+        self.source_gallery.star_clicked.connect(self.toggle_source)
+        self.source_gallery.doubleClicked.connect(self.show_source_preview)
+        self.source_empty = label("选择文件夹后，图片会显示在这里。", "muted")
+        self.source_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.source_stack = QStackedWidget()
+        self.source_stack.addWidget(self.source_empty)
+        self.source_stack.addWidget(self.source_gallery)
+        outer.addWidget(self.source_stack, 1)
+        self.source_dialog = QDialog(self)
+        dialog_layout = layout_for(self.source_dialog, QVBoxLayout, (12, 12, 12, 12))
+        self.source_picture = label("")
+        self.source_picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dialog_layout.addWidget(self.source_picture)
         return page
 
     def build_settings(self):
@@ -474,6 +551,7 @@ class Window(QMainWindow):
     def hide_if_minimized(self):
         if self.isMinimized():
             self.preview_dialog.hide()
+            self.source_dialog.hide()
             self.hide()
 
     def closeEvent(self, event):
@@ -482,6 +560,7 @@ class Window(QMainWindow):
             return
         event.ignore()
         self.preview_dialog.hide()
+        self.source_dialog.hide()
         if self.tray.isVisible():
             self.hide()
         else:
@@ -540,21 +619,53 @@ class Window(QMainWindow):
         if folder:
             self.set_option("import_folder", folder)
             self.import_folder_label.setText(folder)
-            self.import_button.setEnabled(True)
+            self.load_sources()
 
-    def choose_import(self):
-        folder = self.settings["import_folder"]
-        if self.importing or self.closing or not folder:
+    def load_sources(self):
+        self.source_scan += 1
+        self.source_loading = True
+        self.starred_sources.clear()
+        self.source_model.replace([])
+        self.source_empty.setText("正在读取图片…")
+        self.source_stack.setCurrentIndex(0)
+        self.update_import_button()
+        self.submit(self.image_worker, "source_scan", self.source_scan,
+                    scan_import_folder, self.settings["import_folder"])
+
+    def update_import_button(self, *_):
+        selected = self.source_gallery.selectedIndexes()
+        self.import_button.setEnabled(
+            not self.importing and not self.source_loading
+            and any(index.data(GalleryModel.PathRole) not in self.starred_sources
+                    for index in selected))
+
+    def add_selection(self):
+        paths = [index.data(GalleryModel.PathRole) for index in self.source_gallery.selectedIndexes()]
+        self.submit_import([path for path in paths if path not in self.starred_sources])
+
+    def toggle_source(self, path):
+        self.submit_import([path], remove=path in self.starred_sources)
+
+    def submit_import(self, paths, remove=False):
+        if self.importing or self.source_loading or self.closing or not paths:
             return
-        patterns = " ".join(f"*{extension}" for extension in sorted(FORMATS))
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "选择要加入壁纸库的图片", folder, f"图片 ({patterns})")
-        if files:
-            self.importing = True
-            self.import_folder_button.setEnabled(False)
-            self.import_button.setEnabled(False)
-            self.report("正在复制图片到壁纸库…")
-            self.submit(self.rotation_worker, "import", None, import_images, folder, files)
+        self.importing = True
+        self.import_folder_button.setEnabled(False)
+        self.update_import_button()
+        self.report("正在移出壁纸库…" if remove else "正在复制图片到壁纸库…")
+        self.submit(self.rotation_worker, "import", remove, change_imports,
+                    self.settings["import_folder"], paths, self.source_model.paths, remove)
+
+    def show_source_preview(self, index):
+        if not index.isValid() or self.closing:
+            return
+        path = index.data(GalleryModel.PathRole)
+        self.source_preview += 1
+        self.source_dialog.setWindowTitle(path.name)
+        self.source_picture.setText("正在读取图片…")
+        self.source_dialog.resize(400, 280)
+        self.source_dialog.show()
+        self.submit(self.image_worker, "source_preview", self.source_preview, make_preview, path, False)
 
     def refresh_library(self):
         try:
@@ -654,19 +765,42 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "source_scan":
+            if key != self.source_scan:
+                return
+            self.source_loading = False
+            try:
+                paths, self.starred_sources = future.result()
+                self.source_model.replace(paths)
+                self.source_empty.setText("此文件夹没有支持的图片。")
+                self.source_stack.setCurrentIndex(int(bool(paths)))
+            except Exception as error:
+                self.source_empty.setText("无法读取来源文件夹。")
+                self.report(str(error))
+            self.update_import_button()
+            return
+        if kind == "source_preview":
+            if key == self.source_preview and self.source_dialog.isVisible():
+                try:
+                    self.source_picture.setPixmap(QPixmap.fromImage(future.result()))
+                    self.source_dialog.adjustSize()
+                except Exception as error:
+                    self.source_picture.setText(f"无法预览：{error}")
+            return
         if kind == "import":
             self.importing = False
             self.import_folder_button.setEnabled(True)
-            self.import_button.setEnabled(True)
             try:
-                imported, skipped = future.result()
+                changed, skipped, self.starred_sources = future.result()
                 self.refresh_library()
-                summary = f"已导入 {len(imported)} 张图片"
+                self.source_gallery.viewport().update()
+                summary = f"已移出 {changed} 张图片" if key else f"已导入 {changed} 张图片"
                 if skipped:
                     summary += f"，跳过 {len(skipped)} 张\n" + "\n".join(skipped)
                 self.report(summary)
             except Exception as error:
-                self.report(f"导入失败：{error}")
+                self.report(f"更新壁纸库失败：{error}")
+            self.update_import_button()
             if self.closing and not self.pending:
                 self.finish_exit()
             return
@@ -679,6 +813,7 @@ class Window(QMainWindow):
             while len(self.cache) > 96:
                 self.cache.popitem(last=False)
             self.model.refresh_path(key)
+            self.source_model.refresh_path(key)
             if self.isVisible() and not self.isMinimized():
                 self.thumbnail_retry.start()
             return

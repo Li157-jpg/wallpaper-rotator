@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.16"
+VERSION = "V0.17"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -75,19 +75,51 @@ def scan_library():
         return []
 
 
+def source_key(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def recorded_copy(records, source):
+    name = records.get(source_key(source), "")
+    if name and Path(name).name == name:
+        path = LIBRARY / name
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
+
+
+def marked_sources(paths):
+    records = load_json(LIBRARY / ".sources.json", {})
+    return {path for path in paths if recorded_copy(records, path) is not None}
+
+
+def scan_import_folder(folder):
+    folder = Path(folder).resolve()
+    if folder == LIBRARY.resolve():
+        raise ValueError("请选择壁纸库以外的来源文件夹")
+    paths = scan_images(folder)
+    return paths, marked_sources(paths)
+
+
 def import_images(folder, selected):
     folder = Path(folder).resolve()
     LIBRARY.mkdir(parents=True, exist_ok=True)
     if folder == LIBRARY.resolve():
         raise ValueError("请选择壁纸库以外的来源文件夹")
+    index = LIBRARY / ".sources.json"
+    records = load_json(index, {})
     imported, skipped = [], []
     with TemporaryDirectory(prefix=".import-", dir=LIBRARY) as staging:
         for source in dict.fromkeys(map(Path, selected)):
             try:
                 if source.resolve().parent != folder or source.suffix.lower() not in FORMATS:
                     raise ValueError("请选择来源文件夹中受支持的图片")
+                existing = recorded_copy(records, source)
+                if existing:
+                    imported.append(existing)
+                    continue
                 temporary = Path(staging) / source.name
-                shutil.copy2(source, temporary)
+                shutil.copyfile(source, temporary)
                 with open_frame(temporary):
                     pass
                 destination = LIBRARY / source.name
@@ -99,10 +131,44 @@ def import_images(folder, selected):
                     except FileExistsError:
                         destination = LIBRARY / f"{source.stem} ({suffix}){source.suffix}"
                         suffix += 1
+                updated = records | {source_key(source): destination.name}
+                try:
+                    save_json(index, updated)
+                except OSError:
+                    destination.unlink(missing_ok=True)
+                    raise
+                records = updated
                 imported.append(destination)
             except IMAGE_ERRORS as error:
                 skipped.append(f"{source.name}: {error}")
     return imported, skipped
+
+
+def remove_imported_image(source):
+    index = LIBRARY / ".sources.json"
+    records = load_json(index, {})
+    destination = recorded_copy(records, source)
+    if destination is None:
+        return
+    with TemporaryDirectory(prefix=".remove-", dir=LIBRARY) as staging:
+        staged = Path(staging) / destination.name
+        destination.rename(staged)
+        try:
+            del records[source_key(source)]
+            save_json(index, records)
+        except BaseException:
+            staged.rename(destination)
+            raise
+
+
+def change_imports(folder, selected, visible_paths, remove=False):
+    if remove:
+        remove_imported_image(selected[0])
+        changed, skipped = 1, []
+    else:
+        imported, skipped = import_images(folder, selected)
+        changed = len(imported)
+    return changed, skipped, marked_sources(visible_paths)
 
 
 def open_frame(path, max_size=None):
