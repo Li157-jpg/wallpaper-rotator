@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
-                      configure_dpi, load_json, open_frame, rotate_once, save_json,
+                      configure_dpi, load_json, normalize_display, open_frame, rotate_once, save_json,
                       scan_images, screen_size)
 
 STYLESHEET = """
@@ -116,15 +116,13 @@ def make_thumbnail(path):
     return to_image(ImageOps.fit(frame, (336, 204), Image.Resampling.LANCZOS))
 
 
-def make_preview(path, applied, cropped):
+def make_preview(path, applied):
     if not applied:
         return to_image(open_frame(path, (840, 620)))
     with Image.open(path) as image:
         size = screen_size()
         target = (840, max(1, round(840 * size[1] / size[0])))
-        frame = (ImageOps.fit(image, target, Image.Resampling.LANCZOS)
-                 if cropped else ImageOps.contain(image, target, Image.Resampling.LANCZOS))
-        return to_image(frame)
+        return to_image(ImageOps.contain(image, target, Image.Resampling.LANCZOS))
 
 
 class GalleryModel(QAbstractListModel):
@@ -224,6 +222,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = DEFAULTS | load_json(SETTINGS, {})
+        self.settings["display"] = normalize_display(self.settings["display"])
         self.current = load_json(STATE, {}).get("current")
         self.selected = None
         self.pending = False
@@ -410,7 +409,7 @@ class Window(QMainWindow):
         interval.setKeyboardTracking(False)
         interval.valueChanged.connect(lambda value: self.set_option("minutes", value))
         fields.addWidget(interval)
-        hint = label("使用「填充」时，请在 Windows 个性化背景设置中选择「填充」。", "muted")
+        hint = label("壁纸等比例居中并保留整张图。剩余区域可留白或用边缘渐变填充。", "muted")
         hint.setWordWrap(True)
         fields.addWidget(hint)
         form_layout.addWidget(panel)
@@ -545,8 +544,7 @@ class Window(QMainWindow):
         self.current_label.setText("已应用到桌面" if path else "选择一张图片进行预览。")
         self.apply_button.setEnabled(False)
         if path and Path(self.current["bitmap"]).is_file():
-            self.start_preview(Path(self.current["bitmap"]), True,
-                               self.current["display"] == DISPLAYS[0])
+            self.start_preview(Path(self.current["bitmap"]), True)
         else:
             self.preview_token += 1
             self.preview_pixmap = None
@@ -562,7 +560,7 @@ class Window(QMainWindow):
         self.current_label.setText("正在使用" if self.selected == self.current_path()
                                    else "预览不会更改桌面壁纸。")
         self.apply_button.setEnabled(False)
-        self.start_preview(self.selected, False, False)
+        self.start_preview(self.selected, False)
         self.open_compact_preview()
 
     def open_compact_preview(self):
@@ -583,13 +581,13 @@ class Window(QMainWindow):
             self.library_content.addWidget(self.panel)
         self.panel.show()
 
-    def start_preview(self, path, applied, cropped):
+    def start_preview(self, path, applied):
         self.preview_token += 1
         self.preview_pixmap = None
         self.preview.clear()
         self.preview.setText("正在读取…")
         self.submit(self.image_worker, "preview", self.preview_token,
-                    make_preview, path, applied, cropped)
+                    make_preview, path, applied)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -12,16 +12,16 @@ from tempfile import NamedTemporaryFile
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.13"
+VERSION = "V0.14"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
 CACHE = Path(__file__).resolve().parents[1] / "cache"
 # Bump this when the rendered pixels change, including changes to the blur algorithm.
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
-DISPLAYS = ("填充", "完整显示 + 边缘渐变")
+DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变")
 DEFAULTS = dict(folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
                 running=False, collapsed=False)
 MAX_PIXELS = 50_000_000
@@ -136,18 +136,16 @@ def edge_background(frame, size, position):
 
 
 def render(frame, display, size):
-    if display == DISPLAYS[0]:
-        base = Image.new("RGBA", frame.size, "black")
-    else:
-        scale = min(size[0] / frame.width, size[1] / frame.height)
-        frame = frame.resize((max(1, round(frame.width * scale)),
-                              max(1, round(frame.height * scale))),
-                             Image.Resampling.LANCZOS)
-        position = ((size[0] - frame.width) // 2, (size[1] - frame.height) // 2)
+    scale = min(size[0] / frame.width, size[1] / frame.height)
+    frame = frame.resize((max(1, round(frame.width * scale)),
+                          max(1, round(frame.height * scale))),
+                         Image.Resampling.LANCZOS)
+    position = ((size[0] - frame.width) // 2, (size[1] - frame.height) // 2)
+    if display == DISPLAYS[1]:
         base = edge_background(frame, size, position)
-        base.alpha_composite(frame, position)
-        return base.convert("RGB")
-    base.alpha_composite(frame)
+    else:
+        base = Image.new("RGBA", size, "white")
+    base.alpha_composite(frame, position)
     return base.convert("RGB")
 
 
@@ -266,7 +264,7 @@ def rotate_once(settings, selected=None):
         if selected:
             order = [selected.name]
         skipped = []
-        display = settings["display"]
+        display = normalize_display(settings["display"])
         size = screen_size()
         for name in order:
             path = paths[name]
@@ -288,8 +286,7 @@ def rotate_once(settings, selected=None):
             remaining = [item for item in pending if item != name
                          and item not in order[:order.index(name)]]
             state["folders"][key] = dict(last=name, mode=mode, pending=remaining)
-            state["current"] = dict(original=str(path), bitmap=str(output),
-                                    display=settings["display"])
+            state["current"] = dict(original=str(path), bitmap=str(output), display=display)
             warning = ""
             try:
                 save_json(STATE, state)
@@ -297,4 +294,8 @@ def rotate_once(settings, selected=None):
                 warning = f"壁纸已更换，轮换进度未保存：{error}"
             return state["current"], skipped, warning
         raise ValueError("没有可解码的图片\n" + "\n".join(skipped[:5]))
+
+
+def normalize_display(display):
+    return display if display in DISPLAYS else DISPLAYS[0]
 
