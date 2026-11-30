@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.18"
+VERSION = "V0.19"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -23,7 +23,7 @@ CACHE = Path(__file__).resolve().parents[1] / "cache"
 CACHE_FORMAT_VERSION = 2
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
-DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变")
+DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变", "完整显示 + 边缘模糊")
 DEFAULTS = dict(import_folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
                 running=False, collapsed=False)
 MAX_PIXELS = 50_000_000
@@ -161,14 +161,22 @@ def remove_imported_image(source):
             raise
 
 
-def change_imports(folder, selected, visible_paths, remove=False):
+def change_imports(folder, selected, visible_paths, display, remove=False):
+    unprepared = []
     if remove:
         remove_imported_image(selected[0])
         changed, skipped = 1, []
     else:
         imported, skipped = import_images(folder, selected)
         changed = len(imported)
-    return changed, skipped, marked_sources(visible_paths)
+        if imported:
+            size = screen_size()
+            for path in imported:
+                try:
+                    prepare_bitmap(path, display, size)
+                except (OSError, ValueError) as error:
+                    unprepared.append(f"{path.name}: {error}")
+    return changed, skipped, marked_sources(visible_paths), unprepared
 
 
 def open_frame(path, max_size=None):
@@ -240,6 +248,43 @@ def edge_background(frame, size, position):
         size, Image.Resampling.BICUBIC).convert("RGBA")
 
 
+def blurred_edges(frame, size, position):
+    """Extend mirrored edge strips into the gaps, then blur the background."""
+    average = frame.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+    base = Image.new("RGBA", size, average[:3] + (255,))
+    # The background also shows through transparent pixels in the foreground.
+    base.alpha_composite(ImageOps.fit(frame, size, Image.Resampling.BILINEAR))
+    x, y = position
+    width, height = frame.size
+    right, bottom = x + width, y + height
+    for gap, horizontal, before in (
+        (x, True, True), (size[0] - right, True, False),
+        (y, False, True), (size[1] - bottom, False, False),
+    ):
+        if gap <= 0:
+            continue
+        if horizontal:
+            depth = min(gap, width)
+            start = 0 if before else width - depth
+            strip = ImageOps.mirror(frame.crop((start, 0, start + depth, height)))
+            area = (gap, height)
+            offset = (0 if before else right, y)
+        else:
+            depth = min(gap, height)
+            start = 0 if before else height - depth
+            strip = ImageOps.flip(frame.crop((0, start, width, start + depth)))
+            area = (width, gap)
+            offset = (x, 0 if before else bottom)
+        if strip.size != area:
+            strip = strip.resize(area, Image.Resampling.BILINEAR)
+        base.alpha_composite(strip, offset)
+    # Blur a smaller canvas, with a radius proportional to screen size.
+    base.thumbnail((640, 640), Image.Resampling.LANCZOS)
+    return base.filter(ImageFilter.GaussianBlur(max(base.size) * .025)).resize(
+        size, Image.Resampling.BICUBIC
+    )
+
+
 def render(frame, display, size):
     scale = min(size[0] / frame.width, size[1] / frame.height)
     frame = frame.resize((max(1, round(frame.width * scale)),
@@ -248,6 +293,8 @@ def render(frame, display, size):
     position = ((size[0] - frame.width) // 2, (size[1] - frame.height) // 2)
     if display == DISPLAYS[1]:
         base = edge_background(frame, size, position)
+    elif display == DISPLAYS[2]:
+        base = blurred_edges(frame, size, position)
     else:
         base = Image.new("RGBA", size, "white")
     base.alpha_composite(frame, position)
@@ -278,6 +325,29 @@ def save_bitmap(image, output):
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+class SourceImageError(ValueError):
+    """The input image is unavailable or cannot be decoded."""
+
+
+class PreviewChangedError(ValueError):
+    """The rendered image has changed since it was previewed."""
+
+
+def prepare_bitmap(source, display, size):
+    display = normalize_display(display)
+    try:
+        output = cache_path(source, source.stat(), display, size)
+        if output.is_file():
+            return output
+        frame = open_frame(source)
+        if cache_path(source, source.stat(), display, size) != output:
+            raise ValueError("图片在读取时发生变化")
+    except IMAGE_ERRORS as error:
+        raise SourceImageError(str(error)) from error
+    save_bitmap(render(frame, display, size), output)
+    return output
 
 
 def configure_dpi():
@@ -351,7 +421,7 @@ def candidate_order(names, mode, record):
     return shuffled, shuffled if mode == MODES[2] else []
 
 
-def rotate_once(settings, selected=None):
+def rotate_once(settings, selected=None, preview_bitmap=None):
     folder = LIBRARY.resolve()
     mode = settings["mode"]
     with rotation_lock():
@@ -372,18 +442,12 @@ def rotate_once(settings, selected=None):
         for name in order:
             path = paths[name]
             try:
-                info = path.stat()
-                output = cache_path(path, info, display, size)
-                cached = output.is_file()
-                if not cached:
-                    frame = open_frame(path)
-                    if cache_path(path, path.stat(), display, size) != output:
-                        raise ValueError("图片在读取时发生变化")
-            except IMAGE_ERRORS as error:
+                output = prepare_bitmap(path, display, size)
+            except SourceImageError as error:
                 skipped.append(f"{name}: {error}")
                 continue
-            if not cached:
-                save_bitmap(render(frame, display, size), output)
+            if preview_bitmap is not None and output != preview_bitmap:
+                raise PreviewChangedError("壁纸效果已更新，请查看新预览后再应用。")
             set_wallpaper(output)
 
             remaining = [item for item in pending if item != name

@@ -25,9 +25,10 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
-                      change_imports, configure_dpi, load_json, normalize_display, open_frame,
-                      rotate_once, save_json, scan_import_folder, scan_library, screen_size)
+from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
+                      PreviewChangedError, change_imports, configure_dpi, load_json,
+                      normalize_display, open_frame, prepare_bitmap, rotate_once, save_json,
+                      scan_import_folder, scan_library, screen_size)
 
 STYLESHEET = """
 QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
@@ -139,9 +140,12 @@ def make_preview(path, applied):
     if not applied:
         return to_image(open_frame(path, (840, 620)))
     with Image.open(path) as image:
-        size = screen_size()
-        target = (840, max(1, round(840 * size[1] / size[0])))
-        return to_image(ImageOps.contain(image, target, Image.Resampling.LANCZOS))
+        return to_image(ImageOps.contain(image, (840, 620), Image.Resampling.LANCZOS))
+
+
+def make_wallpaper_preview(path, display, size):
+    bitmap = prepare_bitmap(path, display, size)
+    return make_preview(bitmap, True), bitmap
 
 
 def paint_triangle(painter, center, upwards=False, color="#3e5d87"):
@@ -323,13 +327,13 @@ class CardDelegate(QStyledItemDelegate):
         if self.view.stars:
             circle = star_rect(option.rect)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#fff0c4" if active else "#ffffff"))
+            painter.setBrush(QColor("#fff0f0" if active else "#ffffff"))
             painter.drawEllipse(circle)
-            painter.setPen(QColor("#8b5200" if active else "#52657f"))
+            painter.setPen(QColor("#E53935" if active else "#52657f"))
             font = painter.font()
             font.setPixelSize(18)
             painter.setFont(font)
-            painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, "★" if active else "☆")
+            painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, "♥" if active else "♡")
         elif active:
             pill = QRectF(cover.left() + 5, cover.top() + 5, 66, 23)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -402,6 +406,8 @@ class Window(QMainWindow):
         self.deadline = None
         self.preview_token = 0
         self.preview_pixmap = None
+        self.preview_request = None
+        self.preview_bitmap = None
         self.cache = OrderedDict()
         self.inflight = set()
         self.rotation_worker = ThreadPoolExecutor(max_workers=1)
@@ -568,10 +574,13 @@ class Window(QMainWindow):
         fields.addLayout(folder_row)
         self.import_button = button("加入壁纸库", self.add_selection, accent=True)
         self.import_button.setEnabled(False)
-        fields.addWidget(self.import_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        hint = label("Ctrl 可多选，双击查看大图，点击星标可直接加入或移出壁纸库。", "muted")
+        actions = QHBoxLayout()
+        actions.setSpacing(12)
+        actions.addWidget(self.import_button, alignment=Qt.AlignmentFlag.AlignVCenter)
+        hint = label("Ctrl 可多选，双击查看大图，点击爱心可加入或移出壁纸库。", "muted")
         hint.setWordWrap(True)
-        fields.addWidget(hint)
+        actions.addWidget(hint, 1, Qt.AlignmentFlag.AlignVCenter)
+        fields.addLayout(actions)
         outer.addWidget(panel)
         self.source_model = GalleryModel(self, is_source=True)
         self.source_gallery = self.make_gallery(self.source_model)
@@ -622,7 +631,7 @@ class Window(QMainWindow):
         interval.setKeyboardTracking(False)
         interval.valueChanged.connect(lambda value: self.set_option("minutes", value))
         fields.addWidget(interval)
-        hint = label("壁纸等比例居中并保留整张图。剩余区域可留白或用边缘渐变填充。", "muted")
+        hint = label("壁纸等比例居中并保留整张图。剩余区域可留白、用边缘渐变或模糊填充。", "muted")
         hint.setWordWrap(True)
         fields.addWidget(hint)
         form_layout.addWidget(panel)
@@ -724,6 +733,8 @@ class Window(QMainWindow):
             self.report(f"设置未保存：{error}")
         if key in ("running", "minutes"):
             self.reset_deadline()
+        if key == "display":
+            self.request_selected_preview()
 
     def choose_import_folder(self):
         if self.importing or self.closing:
@@ -766,9 +777,10 @@ class Window(QMainWindow):
         self.importing = True
         self.import_folder_button.setEnabled(False)
         self.update_import_button()
-        self.report("正在移出壁纸库…" if remove else "正在复制图片到壁纸库…")
+        self.report("正在移出壁纸库…" if remove else "正在导入并生成壁纸成品…")
         self.submit(self.rotation_worker, "import", remove, change_imports,
-                    self.settings["import_folder"], paths, self.source_model.paths, remove)
+                    self.settings["import_folder"], paths, self.source_model.paths,
+                    self.settings["display"], remove)
 
     def show_source_preview(self, index):
         if not index.isValid() or self.closing:
@@ -801,13 +813,20 @@ class Window(QMainWindow):
     def show_current(self):
         self.gallery.setCurrentIndex(QModelIndex())
         self.selected = None
+        self.preview_request = None
+        self.preview_bitmap = None
         path = self.current_path()
         self.detail_title.setText("当前壁纸")
         self.filename.setText(path.name if path else "")
         self.current_label.setText("已应用到桌面" if path else "选择一张图片进行预览。")
         self.apply_button.setEnabled(False)
-        if path and Path(self.current["bitmap"]).is_file():
-            self.start_preview(Path(self.current["bitmap"]), True)
+        bitmap = Path(self.current["bitmap"]) if path else None
+        if bitmap and not bitmap.is_file():
+            moved = CACHE / bitmap.name
+            if moved.is_file():
+                bitmap = moved
+        if bitmap and bitmap.is_file():
+            self.begin_preview("preview", self.image_worker, make_preview, bitmap, True)
         else:
             self.preview_token += 1
             self.preview_pixmap = None
@@ -818,12 +837,11 @@ class Window(QMainWindow):
         if not index.isValid():
             return
         self.selected = index.data(GalleryModel.PathRole)
-        self.detail_title.setText("图片预览")
+        self.detail_title.setText("壁纸效果预览")
         self.filename.setText(self.selected.name)
         self.current_label.setText("正在使用" if self.selected == self.current_path()
                                    else "预览不会更改桌面壁纸。")
-        self.apply_button.setEnabled(False)
-        self.start_preview(self.selected, False)
+        self.request_selected_preview()
         self.open_compact_preview()
 
     def open_compact_preview(self):
@@ -844,13 +862,25 @@ class Window(QMainWindow):
             self.library_content.addWidget(self.panel)
         self.panel.show()
 
-    def start_preview(self, path, applied):
+    def request_selected_preview(self, force=False):
+        if self.selected is None or self.closing:
+            return False
+        request = (self.selected, self.settings["display"], screen_size())
+        if not force and request == self.preview_request:
+            return False
+        self.preview_request = request
+        self.preview_bitmap = None
+        self.apply_button.setEnabled(False)
+        self.begin_preview("wallpaper_preview", self.rotation_worker,
+                           make_wallpaper_preview, *request)
+        return True
+
+    def begin_preview(self, kind, worker, function, *args):
         self.preview_token += 1
         self.preview_pixmap = None
         self.preview.clear()
         self.preview.setText("正在读取…")
-        self.submit(self.image_worker, "preview", self.preview_token,
-                    make_preview, path, applied)
+        self.submit(worker, kind, self.preview_token, function, *args)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -905,12 +935,16 @@ class Window(QMainWindow):
             self.importing = False
             self.import_folder_button.setEnabled(True)
             try:
-                changed, skipped, self.starred_sources = future.result()
+                changed, skipped, self.starred_sources, unprepared = future.result()
                 self.refresh_library()
                 self.source_gallery.viewport().update()
                 summary = f"已移出 {changed} 张图片" if key else f"已导入 {changed} 张图片"
                 if skipped:
-                    summary += f"，跳过 {len(skipped)} 张\n" + "\n".join(skipped)
+                    summary += f"，跳过 {len(skipped)} 张"
+                if unprepared:
+                    summary += f"，{len(unprepared)} 张成品待生成"
+                if skipped or unprepared:
+                    summary += "\n" + "\n".join(skipped + unprepared)
                 self.report(summary)
             except Exception as error:
                 self.report(f"更新壁纸库失败：{error}")
@@ -931,19 +965,22 @@ class Window(QMainWindow):
             if self.isVisible() and not self.isMinimized():
                 self.thumbnail_retry.start()
             return
-        if kind == "preview":
+        if kind in ("preview", "wallpaper_preview"):
             if key == self.preview_token:
                 try:
-                    self.preview_pixmap = QPixmap.fromImage(future.result())
+                    image = future.result()
+                    if kind == "wallpaper_preview":
+                        image, self.preview_bitmap = image
+                    self.preview_pixmap = QPixmap.fromImage(image)
                     self.paint_preview()
-                    self.apply_button.setEnabled(bool(self.selected) and not self.pending)
+                    self.apply_button.setEnabled(self.preview_bitmap is not None and not self.pending)
                 except Exception as error:
                     self.preview.setText("无法预览此图片")
                     self.report(str(error))
             return
         self.pending = False
         self.next_button.setEnabled(True)
-        self.apply_button.setEnabled(bool(self.selected) and self.preview_pixmap is not None)
+        self.apply_button.setEnabled(self.preview_bitmap is not None)
         try:
             old = self.current_path()
             self.current, skipped, warning = future.result()
@@ -953,6 +990,9 @@ class Window(QMainWindow):
                 logging.info("跳过 %s", skip)
             self.show_current()
             self.report(warning or ("已更换壁纸" + (f"，跳过 {len(skipped)} 张" if skipped else "")))
+        except PreviewChangedError as error:
+            self.request_selected_preview(force=True)
+            self.report(str(error))
         except Exception as error:
             self.report(str(error))
         if self.closing and not self.importing:
@@ -961,10 +1001,10 @@ class Window(QMainWindow):
             self.reset_deadline()
 
     def apply_selection(self):
-        if self.selected:
-            self.change(selected=self.selected)
+        if self.selected and not self.request_selected_preview() and self.preview_bitmap:
+            self.change(selected=self.selected, preview_bitmap=self.preview_bitmap)
 
-    def change(self, checked=False, selected=None):
+    def change(self, checked=False, selected=None, preview_bitmap=None):
         if self.pending or self.closing:
             return
         if not self.model.paths:
@@ -976,7 +1016,8 @@ class Window(QMainWindow):
         self.deadline = None
         self.next_button.setEnabled(False)
         self.apply_button.setEnabled(False)
-        self.submit(self.rotation_worker, "rotation", None, rotate_once, self.settings.copy(), selected)
+        self.submit(self.rotation_worker, "rotation", None, rotate_once, self.settings.copy(),
+                    selected, preview_bitmap)
         self.tick()
 
     def reset_deadline(self):
@@ -993,6 +1034,8 @@ class Window(QMainWindow):
         self.tick()
 
     def tick(self):
+        if self.selected and self.isVisible() and self.pages.currentIndex() == 0:
+            self.request_selected_preview()
         if not self.pending and self.deadline is not None and self.deadline <= time.monotonic():
             self.change()
         self.play_button.setText("暂停" if self.settings["running"] else "开始")
