@@ -285,7 +285,9 @@ class Window(QMainWindow):
         self.sidebar = QFrame(objectName="sidebar")
         nav_layout = layout_for(self.sidebar, QVBoxLayout, (10, 20, 10, 10), 8)
         self.nav = []
-        for index, (mark, name) in enumerate((("▦", "壁纸"), ("⚙", "设置"))):
+        for index, (mark, name) in enumerate((("▦", "壁纸库"), ("↓", "导入"), ("⚙", "设置"))):
+            if index == 2:
+                nav_layout.addStretch()
             item = button(name, lambda checked=False, page=index: self.show_page(page))
             item.setCheckable(True)
             item.setProperty("nav", True)
@@ -293,11 +295,10 @@ class Window(QMainWindow):
             item.setToolTip(name)
             self.nav.append((item, mark, name))
             nav_layout.addWidget(item)
-        nav_layout.addStretch()
-        nav_layout.addWidget(label(VERSION, "muted"), alignment=Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.sidebar)
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_library())
+        self.pages.addWidget(self.build_import())
         self.pages.addWidget(self.build_settings())
         row.addWidget(self.pages, 1)
         shell.addWidget(body, 1)
@@ -320,8 +321,7 @@ class Window(QMainWindow):
         self.preview_button.hide()
         heading.addWidget(self.preview_button)
         heading.addWidget(button("刷新", self.refresh_library))
-        self.import_button = button("导入图片", self.choose_import, accent=True)
-        heading.addWidget(self.import_button)
+        heading.addWidget(button("导入图片", lambda: self.show_page(1), accent=True))
         outer.addLayout(heading)
 
         self.library_content = QHBoxLayout()
@@ -373,6 +373,31 @@ class Window(QMainWindow):
         self.preview_dialog.setMinimumWidth(310)
         self.dialog_content = layout_for(self.preview_dialog, QVBoxLayout, (12, 12, 12, 12))
         self.compact = False
+        return page
+
+    def build_import(self):
+        page = QWidget()
+        outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19))
+        outer.addWidget(label("导入图片", "title"))
+        panel = QFrame(objectName="panel")
+        panel.setMaximumWidth(640)
+        fields = layout_for(panel, QVBoxLayout, (20, 18, 20, 18), 12)
+        fields.addWidget(label("来源文件夹", "section"))
+        folder_row = QHBoxLayout()
+        self.import_folder_label = label(self.settings["import_folder"] or "尚未选择文件夹", "muted")
+        self.import_folder_label.setWordWrap(True)
+        folder_row.addWidget(self.import_folder_label, 1)
+        self.import_folder_button = button("选择文件夹", self.choose_import_folder)
+        folder_row.addWidget(self.import_folder_button)
+        fields.addLayout(folder_row)
+        self.import_button = button("选择图片并导入", self.choose_import, accent=True)
+        self.import_button.setEnabled(bool(self.settings["import_folder"]))
+        fields.addWidget(self.import_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        hint = label("可一次选择多张图片。程序会复制所选图片，原文件保留原样。", "muted")
+        hint.setWordWrap(True)
+        fields.addWidget(hint)
+        outer.addWidget(panel)
+        outer.addStretch()
         return page
 
     def build_settings(self):
@@ -507,19 +532,26 @@ class Window(QMainWindow):
         if key in ("running", "minutes"):
             self.reset_deadline()
 
-    def choose_import(self):
+    def choose_import_folder(self):
         if self.importing or self.closing:
             return
         folder = QFileDialog.getExistingDirectory(
             self, "选择图片来源文件夹", self.settings["import_folder"])
-        if not folder:
+        if folder:
+            self.set_option("import_folder", folder)
+            self.import_folder_label.setText(folder)
+            self.import_button.setEnabled(True)
+
+    def choose_import(self):
+        folder = self.settings["import_folder"]
+        if self.importing or self.closing or not folder:
             return
         patterns = " ".join(f"*{extension}" for extension in sorted(FORMATS))
         files, _ = QFileDialog.getOpenFileNames(
             self, "选择要加入壁纸库的图片", folder, f"图片 ({patterns})")
         if files:
-            self.set_option("import_folder", folder)
             self.importing = True
+            self.import_folder_button.setEnabled(False)
             self.import_button.setEnabled(False)
             self.report("正在复制图片到壁纸库…")
             self.submit(self.rotation_worker, "import", None, import_images, folder, files)
@@ -624,6 +656,7 @@ class Window(QMainWindow):
     def on_completed(self, kind, key, future):
         if kind == "import":
             self.importing = False
+            self.import_folder_button.setEnabled(True)
             self.import_button.setEnabled(True)
             try:
                 imported, skipped = future.result()
