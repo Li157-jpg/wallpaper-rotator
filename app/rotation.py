@@ -13,12 +13,13 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.20"
+VERSION = "V0.21"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
 LIBRARY = DATA / "library"
 CACHE = Path(__file__).resolve().parents[1] / "cache"
+BUNDLED_SAMPLE = CACHE.parent / "assets" / "sample.jpg"
 # Bump this when the rendered pixels change, including changes to the blur algorithm.
 CACHE_FORMAT_VERSION = 3
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
@@ -76,7 +77,10 @@ def scan_library():
 
 
 def source_key(path):
-    return os.path.normcase(str(Path(path).resolve()))
+    path = Path(path).resolve()
+    if path == BUNDLED_SAMPLE.resolve():
+        return "builtin:sample.jpg"
+    return os.path.normcase(str(path))
 
 
 def recorded_copy(records, source):
@@ -142,6 +146,16 @@ def import_images(folder, selected):
             except IMAGE_ERRORS as error:
                 skipped.append(f"{source.name}: {error}")
     return imported, skipped
+
+
+def install_bundled_sample():
+    existing = recorded_copy(load_json(LIBRARY / ".sources.json", {}), BUNDLED_SAMPLE)
+    if existing:
+        return existing
+    imported, skipped = import_images(BUNDLED_SAMPLE.parent, [BUNDLED_SAMPLE])
+    if not imported:
+        raise ValueError("\n".join(skipped) or "找不到内置示例壁纸")
+    return imported[0]
 
 
 def remove_imported_image(source):

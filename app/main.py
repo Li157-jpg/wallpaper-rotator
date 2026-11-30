@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
-                      PreviewChangedError, change_imports, configure_dpi, load_json,
+                      PreviewChangedError, change_imports, configure_dpi, install_bundled_sample, load_json,
                       normalize_display, open_frame, prepare_bitmap, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
 
@@ -424,6 +424,10 @@ class Window(QMainWindow):
         self.thumbnail_retry.timeout.connect(self.source_gallery.viewport().update)
         self.clock = QTimer(self, interval=250)
         self.clock.timeout.connect(self.tick)
+        try:
+            install_bundled_sample()
+        except (OSError, ValueError) as error:
+            self.report(f"无法加入内置示例壁纸：{error}")
         self.refresh_library()
         self.show_current()
         self.reset_deadline()
