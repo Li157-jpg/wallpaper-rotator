@@ -1,4 +1,4 @@
-"""V0.11 desktop interface for the local wallpaper rotator."""
+"""Desktop interface for the local wallpaper rotator."""
 import logging
 import sys
 import time
@@ -14,14 +14,15 @@ if vendor.is_dir():
     sys.path.insert(0, str(vendor))
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import (QAbstractListModel, QModelIndex, QRectF, QSize, Qt,
-                            QTimer, Signal)
+from PySide6.QtCore import (QAbstractListModel, QEasingCurve, QEvent, QModelIndex, QPointF,
+                            QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
-                           QPen, QPixmap)
+                           QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView,
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
-    QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionSpinBox,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
@@ -44,7 +45,7 @@ QMainWindow, #workspace { background: #f4f6fa; }
 QPushButton { padding: 8px 13px; background: #ffffff; border: 1px solid #d8e1ee;
               border-radius: 8px; min-height: 17px; }
 QPushButton:hover { background: #edf4fc; border-color: #bdd1ea; }
-QPushButton:focus, QComboBox:focus, QSpinBox:focus { border-color: #2764c5; }
+QPushButton:focus, QSpinBox:focus { border-color: #2764c5; }
 QPushButton:disabled { background: #eef2f6; color: #65758b; }
 QPushButton[accent="true"] { background: #1d5dc2; border-color: #1d5dc2; color: white; }
 QPushButton[accent="true"]:hover { background: #174eab; }
@@ -52,10 +53,28 @@ QPushButton[accent="true"]:disabled { background: #627d9f; border-color: #627d9f
 QPushButton[nav="true"] { border-color: transparent; text-align: left; }
 QPushButton[nav="true"]:checked { background: #e7effd; color: #174da4; font-weight: 600; }
 QPushButton[nav="true"][compact="true"] { text-align: center; padding: 8px 1px; }
-QComboBox, QSpinBox { min-height: 32px; padding: 2px 8px; background: white;
-                      border: 1px solid #cbd7e6; border-radius: 7px; }
-QComboBox QAbstractItemView { background: white; selection-background-color: #e7effd;
-                              selection-color: #174da4; }
+QPushButton#settingDropdown { text-align: left; padding: 8px 36px 8px 12px;
+                              border-radius: 11px; border-color: #cbd7e6; }
+QPushButton#settingDropdown:checked, QPushButton#settingDropdown:focus {
+    border-color: #2764c5; background: #f5f8ff;
+}
+QListWidget#settingChoices { background: white; border: 1px solid #d8e1ee;
+                             border-radius: 10px; outline: 0; }
+QListWidget#settingChoices::item { padding: 0 12px; border-radius: 7px; }
+QListWidget#settingChoices::item:hover { background: #f1f5ff; }
+QListWidget#settingChoices::item:selected { background: #e7effd; color: #174da4; }
+QSpinBox { min-height: 36px; padding: 1px 36px 1px 12px; background: white;
+           border: 1px solid #cbd7e6; border-radius: 11px; }
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border; width: 29px; height: 18px;
+    margin-right: 1px; background: #eff4fc; border-left: 1px solid #d8e1ee;
+}
+QSpinBox::up-button { subcontrol-position: top right; margin-top: 1px; border-top-right-radius: 10px; }
+QSpinBox::down-button { subcontrol-position: bottom right; margin-bottom: 1px;
+                       border-bottom-right-radius: 10px; border-top: 1px solid #d8e1ee; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #dce9fd; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background: #c9dcfa; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { image: none; width: 0; height: 0; }
 QListView { background: transparent; border: 0; outline: 0; }
 QScrollBar:vertical { width: 8px; background: transparent; }
 QScrollBar::handle:vertical { background: #bccbdd; min-height: 22px; border-radius: 4px; }
@@ -123,6 +142,102 @@ def make_preview(path, applied):
         size = screen_size()
         target = (840, max(1, round(840 * size[1] / size[0])))
         return to_image(ImageOps.contain(image, target, Image.Resampling.LANCZOS))
+
+
+def paint_triangle(painter, center, upwards=False, color="#3e5d87"):
+    x, y = center.x(), center.y()
+    direction = -1 if upwards else 1
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawPolygon(QPolygonF([
+        QPointF(x - 4.5, y - 2.5 * direction),
+        QPointF(x + 4.5, y - 2.5 * direction),
+        QPointF(x, y + 3.5 * direction),
+    ]))
+
+
+class DropdownButton(QPushButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            paint_triangle(painter, QPointF(self.width() - 18, self.height() / 2), self.isChecked())
+
+
+class SettingsDropdown(QWidget):
+    value_changed = Signal(str)
+
+    def __init__(self, title, choices, value):
+        super().__init__()
+        self.value = value if value in choices else choices[0]
+        layout = layout_for(self, QVBoxLayout, spacing=4)
+        self.trigger = DropdownButton(self.value, objectName="settingDropdown")
+        self.trigger.setCheckable(True)
+        self.trigger.setAccessibleName(title)
+        layout.addWidget(self.trigger)
+        self.choices = QListWidget(objectName="settingChoices")
+        self.choices.setAccessibleName(f"{title}选项")
+        self.choices.addItems(choices)
+        for row in range(self.choices.count()):
+            self.choices.item(row).setSizeHint(QSize(0, 36))
+        self.choices.setMaximumHeight(0)
+        self.choices.hide()
+        layout.addWidget(self.choices)
+        self.animation = QPropertyAnimation(self.choices, b"maximumHeight", self)
+        self.animation.setDuration(500)
+        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.finished.connect(self.finish_animation)
+        self.trigger.toggled.connect(self.expand)
+        self.choices.itemClicked.connect(self.select)
+        self.choices.itemActivated.connect(self.select)
+        self.choices.installEventFilter(self)
+
+    def expand(self, expanded):
+        self.animation.stop()
+        if expanded:
+            self.choices.setCurrentRow(next(
+                row for row in range(self.choices.count()) if self.choices.item(row).text() == self.value))
+            self.choices.show()
+            self.choices.setFocus()
+        self.animation.setStartValue(self.choices.maximumHeight())
+        self.animation.setEndValue(self.choices.count() * 36 + 2 if expanded else 0)
+        self.animation.start()
+
+    def finish_animation(self):
+        if not self.trigger.isChecked():
+            self.choices.hide()
+
+    def select(self, item):
+        value = item.text()
+        if value != self.value:
+            self.value = value
+            self.trigger.setText(value)
+            self.value_changed.emit(value)
+        self.trigger.setChecked(False)
+        self.trigger.setFocus()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.trigger.setChecked(False)
+            self.trigger.setFocus()
+            return True
+        return super().eventFilter(watched, event)
+
+
+class IntervalSpinBox(QSpinBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        bounds = QStyle.ComplexControl.CC_SpinBox
+        with QPainter(self) as painter:
+            for subcontrol, upwards, available in (
+                (QStyle.SubControl.SC_SpinBoxUp, True, self.value() < self.maximum()),
+                (QStyle.SubControl.SC_SpinBoxDown, False, self.value() > self.minimum()),
+            ):
+                rect = self.style().subControlRect(bounds, option, subcontrol, self)
+                color = "#3e5d87" if self.isEnabled() and available else "#a5b2c3"
+                paint_triangle(painter, QRectF(rect).center(), upwards, color)
 
 
 class GalleryModel(QAbstractListModel):
@@ -494,14 +609,13 @@ class Window(QMainWindow):
                                     ("显示方式", "display", DISPLAYS)):
             fields.addSpacing(7)
             fields.addWidget(label(title, "section"))
-            combo = QComboBox()
-            combo.addItems(choices)
-            combo.setCurrentText(self.settings[key])
-            combo.currentTextChanged.connect(lambda value, option=key: self.set_option(option, value))
-            fields.addWidget(combo)
+            dropdown = SettingsDropdown(title, choices, self.settings[key])
+            dropdown.value_changed.connect(lambda value, option=key: self.set_option(option, value))
+            fields.addWidget(dropdown)
         fields.addSpacing(7)
         fields.addWidget(label("轮换间隔", "section"))
-        interval = QSpinBox()
+        interval = IntervalSpinBox()
+        interval.setAccessibleName("轮换间隔")
         interval.setRange(1, 1440)
         interval.setSuffix(" 分钟")
         interval.setValue(self.settings["minutes"])
