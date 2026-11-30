@@ -13,14 +13,14 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.19"
+VERSION = "V0.20"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
 LIBRARY = DATA / "library"
 CACHE = Path(__file__).resolve().parents[1] / "cache"
 # Bump this when the rendered pixels change, including changes to the blur algorithm.
-CACHE_FORMAT_VERSION = 2
+CACHE_FORMAT_VERSION = 3
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
 DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变", "完整显示 + 边缘模糊")
@@ -249,7 +249,7 @@ def edge_background(frame, size, position):
 
 
 def blurred_edges(frame, size, position):
-    """Extend mirrored edge strips into the gaps, then blur the background."""
+    """Fill each gap with its source edge strip in the original orientation."""
     average = frame.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
     base = Image.new("RGBA", size, average[:3] + (255,))
     # The background also shows through transparent pixels in the foreground.
@@ -266,13 +266,13 @@ def blurred_edges(frame, size, position):
         if horizontal:
             depth = min(gap, width)
             start = 0 if before else width - depth
-            strip = ImageOps.mirror(frame.crop((start, 0, start + depth, height)))
+            strip = frame.crop((start, 0, start + depth, height))
             area = (gap, height)
             offset = (0 if before else right, y)
         else:
             depth = min(gap, height)
             start = 0 if before else height - depth
-            strip = ImageOps.flip(frame.crop((0, start, width, start + depth)))
+            strip = frame.crop((0, start, width, start + depth))
             area = (width, gap)
             offset = (x, 0 if before else bottom)
         if strip.size != area:
