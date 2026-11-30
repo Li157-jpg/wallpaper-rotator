@@ -1,0 +1,277 @@
+"""Static wallpaper rotation for one Windows display."""
+import ctypes
+import json
+import os
+import random
+import re
+from contextlib import contextmanager
+from ctypes import wintypes
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
+
+VERSION = "V0.11"
+DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
+SETTINGS = DATA / "settings.json"
+STATE = DATA / "state.json"
+CACHE = DATA / "cache"
+FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
+MODES = ("顺序", "随机", "随机不重复")
+DISPLAYS = ("填充", "完整显示 + 边缘渐变")
+DEFAULTS = dict(folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
+                running=False, collapsed=False)
+MAX_PIXELS = 50_000_000
+IMAGE_ERRORS = (UnidentifiedImageError, Image.DecompressionBombError, OSError,
+                ValueError, SyntaxError, EOFError)
+
+
+def load_json(path, default):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return default
+
+
+def save_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                            delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False)
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def natural_key(path):
+    parts = re.split(r"(\d+)", path.name.casefold())
+    return tuple(int(part) if index % 2 else part
+                 for index, part in enumerate(parts)), path.name
+
+
+def scan_images(folder):
+    return sorted((path for path in Path(folder).iterdir()
+                   if path.suffix.lower() in FORMATS and path.is_file()),
+                  key=natural_key)
+
+
+def open_frame(path, max_size=None):
+    if path.suffix.lower() not in FORMATS:
+        raise ValueError("不支持的图片格式")
+    with Image.open(path) as source:
+        if source.format == "GIF" or source.width * source.height > MAX_PIXELS:
+            raise ValueError("不支持的图片格式或图片过大")
+        source.seek(0)
+        if max_size:
+            source.thumbnail(max_size, Image.Resampling.LANCZOS)
+        frame = ImageOps.exif_transpose(source).convert("RGBA")
+        if not frame.getchannel("A").getbbox():
+            raise ValueError("图片完全透明")
+        return frame
+
+
+def edge_background(frame, size, position):
+    """Interpolate visible colors sampled along the four edges."""
+    sample = frame.copy()
+    sample.thumbnail((96, 96), Image.Resampling.BOX)
+    width, height = sample.size
+    pixels = sample.load()
+    alpha_box = sample.getchannel("A").getbbox()
+    if not alpha_box:
+        return Image.new("RGBA", size, "black")
+    first = next(pixel[:3] for pixel in sample.getdata() if pixel[3])
+    left, top, right, bottom = alpha_box
+
+    def sample_line(points):
+        visible = [pixels[x, y] for x, y in points if pixels[x, y][3] >= 16]
+        if not visible:
+            return first
+        return tuple(sum(pixel[channel] for pixel in visible) // len(visible)
+                     for channel in range(3))
+
+    depth_x = max(1, round((right - left) * .05))
+    depth_y = max(1, round((bottom - top) * .05))
+    sides = [
+        [sample_line((x, y) for x in range(left, left + depth_x)) for y in range(height)],
+        [sample_line((x, y) for x in range(right - depth_x, right)) for y in range(height)],
+        [sample_line((x, y) for y in range(top, top + depth_y)) for x in range(width)],
+        [sample_line((x, y) for y in range(bottom - depth_y, bottom)) for x in range(width)],
+    ]
+    canvas_width, canvas_height = size
+    grid_width = max(1, round(canvas_width * 128 / max(size)))
+    grid_height = max(1, round(canvas_height * 128 / max(size)))
+    x0, y0 = position
+    colors = []
+    for row in range(grid_height):
+        y = (row + .5) * canvas_height / grid_height
+        v = (y - y0) / frame.height
+        sy = min(height - 1, max(0, int(v * height)))
+        for column in range(grid_width):
+            x = (column + .5) * canvas_width / grid_width
+            u = (x - x0) / frame.width
+            sx = min(width - 1, max(0, int(u * width)))
+            distances = (abs(u), abs(1 - u), abs(v), abs(1 - v))
+            weights = [1 / (.08 + distance) ** 3 for distance in distances]
+            samples = (sides[0][sy], sides[1][sy], sides[2][sx], sides[3][sx])
+            total = sum(weights)
+            shade = 1 - min(.18, max(0, -u, u - 1, -v, v - 1) * .16)
+            colors.append(tuple(round(shade * sum(color[channel] * weight
+                                                  for color, weight in zip(samples, weights))
+                                      / total) for channel in range(3)))
+    background = Image.new("RGB", (grid_width, grid_height))
+    background.putdata(colors)
+    return background.filter(ImageFilter.GaussianBlur(2)).resize(
+        size, Image.Resampling.BICUBIC).convert("RGBA")
+
+
+def render(frame, display, size):
+    if display == DISPLAYS[0]:
+        base = Image.new("RGBA", frame.size, "black")
+    else:
+        scale = min(size[0] / frame.width, size[1] / frame.height)
+        frame = frame.resize((max(1, round(frame.width * scale)),
+                              max(1, round(frame.height * scale))),
+                             Image.Resampling.LANCZOS)
+        position = ((size[0] - frame.width) // 2, (size[1] - frame.height) // 2)
+        base = edge_background(frame, size, position)
+        base.alpha_composite(frame, position)
+        return base.convert("RGB")
+    base.alpha_composite(frame)
+    return base.convert("RGB")
+
+
+def configure_dpi():
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except AttributeError:
+        ctypes.windll.user32.SetProcessDPIAware()
+
+
+def screen_size():
+    user = ctypes.windll.user32
+    return user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+
+
+def set_wallpaper(path):
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    setter = user.SystemParametersInfoW
+    setter.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.LPCWSTR, wintypes.UINT]
+    setter.restype = wintypes.BOOL
+    if not setter(20, 0, str(path), 3):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def rotation_lock():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateMutexW(None, False, r"Local\WallpaperRotator.V01")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        status = kernel.WaitForSingleObject(handle, 0)
+        if status == 258:
+            raise RuntimeError("正在更换壁纸")
+        if status not in (0, 128):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def candidate_order(names, mode, record):
+    last = record.get("last")
+    if mode == MODES[0]:
+        start = (names.index(last) + 1) % len(names) if last in names else 0
+        return names[start:] + names[:start], []
+    if mode == MODES[2] and record.get("mode") == mode:
+        pending = [name for name in record.get("pending", []) if name in names]
+        if pending:
+            fallback = [name for name in names if name not in pending]
+            random.shuffle(fallback)
+            if last in fallback:
+                fallback.remove(last)
+                fallback.append(last)
+            return pending + fallback, pending
+    shuffled = [name for name in names if name != last]
+    random.shuffle(shuffled)
+    if last in names:
+        shuffled.append(last)
+    if mode == MODES[2] and len(shuffled) > 2 and last in names:
+        index = random.randrange(1, len(shuffled))
+        shuffled[index], shuffled[-1] = shuffled[-1], shuffled[index]
+    return shuffled, shuffled if mode == MODES[2] else []
+
+
+def rotate_once(settings, selected=None):
+    if not settings["folder"]:
+        raise ValueError("请先选择图片文件夹")
+    folder = Path(settings["folder"]).resolve()
+    mode = settings["mode"]
+    with rotation_lock():
+        state = load_json(STATE, {"folders": {}})
+        key = os.path.normcase(str(folder))
+        record = state["folders"].get(key, {})
+        paths = {path.name: path for path in scan_images(folder)}
+        if not paths:
+            raise ValueError("文件夹中没有支持的图片")
+        if selected and (selected.parent.resolve() != folder or selected.name not in paths):
+            raise ValueError("所选图片已经不在当前图片库中")
+        order, pending = candidate_order(list(paths), mode, record)
+        if selected:
+            order = [selected.name]
+        skipped = []
+        for name in order:
+            path = paths[name]
+            try:
+                frame = open_frame(path)
+            except IMAGE_ERRORS as error:
+                skipped.append(f"{name}: {error}")
+                continue
+            rendered = render(frame, settings["display"], screen_size())
+            CACHE.mkdir(parents=True, exist_ok=True)
+            output = CACHE / f"wallpaper-{uuid4().hex}.bmp"
+            try:
+                rendered.save(output)
+                set_wallpaper(output)
+            except BaseException:
+                output.unlink(missing_ok=True)
+                raise
+
+            remaining = [item for item in pending if item != name
+                         and item not in order[:order.index(name)]]
+            state["folders"][key] = dict(last=name, mode=mode, pending=remaining)
+            state["current"] = dict(original=str(path), bitmap=str(output),
+                                    display=settings["display"])
+            warning = ""
+            try:
+                save_json(STATE, state)
+            except OSError as error:
+                warning = f"壁纸已更换，轮换进度未保存：{error}"
+            else:
+                for old in CACHE.glob("wallpaper-*.bmp"):
+                    if old != output:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+            return state["current"], skipped, warning
+        raise ValueError("没有可解码的图片\n" + "\n".join(skipped[:5]))
+

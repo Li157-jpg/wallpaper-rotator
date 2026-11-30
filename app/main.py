@@ -1,0 +1,725 @@
+"""V0.11 desktop interface for the local wallpaper rotator."""
+import logging
+import sys
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+vendor = Path(__file__).parent / "vendor"
+if vendor.is_dir():
+    sys.path.insert(0, str(vendor))
+
+from PIL import Image, ImageOps
+from PySide6.QtCore import (QAbstractListModel, QModelIndex, QRectF, QSize, Qt,
+                            QTimer, Signal)
+from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
+                           QPen, QPixmap)
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
+    QScrollArea, QStackedWidget, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+from rotation import (DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
+                      configure_dpi, load_json, open_frame, rotate_once, save_json,
+                      scan_images, screen_size)
+
+STYLESHEET = """
+QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
+QMainWindow, #workspace { background: #f4f6fa; }
+#header, #sidebar, #panel { background: #ffffff; }
+#header { border-bottom: 1px solid #e1e7f0; }
+#sidebar { border-right: 1px solid #e1e7f0; }
+#panel { border: 1px solid #e1e7f0; border-radius: 14px; }
+#brand { font-size: 17px; font-weight: 700; }
+#title { font-size: 29px; font-weight: 700; }
+#section { font-size: 15px; font-weight: 600; }
+#muted { color: #51657c; }
+#status { color: #51657c; padding: 4px 0; }
+#preview { background: #e8edf5; border-radius: 9px; color: #51657c; }
+QPushButton { padding: 8px 13px; background: #ffffff; border: 1px solid #d8e1ee;
+              border-radius: 8px; min-height: 17px; }
+QPushButton:hover { background: #edf4fc; border-color: #bdd1ea; }
+QPushButton:focus, QComboBox:focus, QSpinBox:focus { border-color: #2764c5; }
+QPushButton:disabled { background: #eef2f6; color: #65758b; }
+QPushButton[accent="true"] { background: #1d5dc2; border-color: #1d5dc2; color: white; }
+QPushButton[accent="true"]:hover { background: #174eab; }
+QPushButton[accent="true"]:disabled { background: #627d9f; border-color: #627d9f; }
+QPushButton[nav="true"] { border-color: transparent; text-align: left; }
+QPushButton[nav="true"]:checked { background: #e7effd; color: #174da4; font-weight: 600; }
+QPushButton[nav="true"][compact="true"] { text-align: center; padding: 8px 1px; }
+QComboBox, QSpinBox { min-height: 32px; padding: 2px 8px; background: white;
+                      border: 1px solid #cbd7e6; border-radius: 7px; }
+QComboBox QAbstractItemView { background: white; selection-background-color: #e7effd;
+                              selection-color: #174da4; }
+QListView { background: transparent; border: 0; outline: 0; }
+QScrollBar:vertical { width: 8px; background: transparent; }
+QScrollBar::handle:vertical { background: #bccbdd; min-height: 22px; border-radius: 4px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+"""
+
+
+def label(text, role=None):
+    widget = QLabel(text)
+    if role:
+        widget.setObjectName(role)
+    return widget
+
+
+def button(text, callback, accent=False):
+    widget = QPushButton(text)
+    widget.setProperty("accent", accent)
+    widget.clicked.connect(callback)
+    return widget
+
+
+def layout_for(widget, layout_type, margins=(0, 0, 0, 0), spacing=12):
+    layout = layout_type(widget)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return layout
+
+
+def app_icon():
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#1d5dc2"))
+        painter.drawRoundedRect(1, 1, 62, 62, 14, 14)
+        painter.setBrush(QColor("#dbe9ff"))
+        painter.drawEllipse(42, 12, 9, 9)
+        mountain = QPainterPath()
+        mountain.moveTo(9, 51)
+        mountain.lineTo(26, 25)
+        mountain.lineTo(39, 41)
+        mountain.lineTo(46, 33)
+        mountain.lineTo(56, 51)
+        mountain.closeSubpath()
+        painter.drawPath(mountain)
+    return QIcon(pixmap)
+
+
+def to_image(frame):
+    rgb = frame.convert("RGB")
+    return QImage(rgb.tobytes(), rgb.width, rgb.height, rgb.width * 3,
+                  QImage.Format.Format_RGB888).copy()
+
+
+def make_thumbnail(path):
+    frame = open_frame(path, (640, 420))
+    return to_image(ImageOps.fit(frame, (336, 204), Image.Resampling.LANCZOS))
+
+
+def make_preview(path, applied, cropped):
+    if not applied:
+        return to_image(open_frame(path, (840, 620)))
+    with Image.open(path) as image:
+        size = screen_size()
+        target = (840, max(1, round(840 * size[1] / size[0])))
+        frame = (ImageOps.fit(image, target, Image.Resampling.LANCZOS)
+                 if cropped else ImageOps.contain(image, target, Image.Resampling.LANCZOS))
+        return to_image(frame)
+
+
+class GalleryModel(QAbstractListModel):
+    PathRole = Qt.ItemDataRole.UserRole + 1
+    ActiveRole = Qt.ItemDataRole.UserRole + 2
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.paths = []
+        self.rows = {}
+
+    def replace(self, paths):
+        self.beginResetModel()
+        self.paths = paths
+        self.rows = {path: row for row, path in enumerate(paths)}
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.paths)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        path = self.paths[index.row()]
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return path.name
+        if role == self.PathRole:
+            return path
+        if role == self.ActiveRole:
+            return path == self.window.current_path()
+        return None
+
+    def refresh_path(self, path):
+        if path in self.rows:
+            index = self.index(self.rows[path])
+            self.dataChanged.emit(index, index, [])
+
+
+class CardDelegate(QStyledItemDelegate):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    def sizeHint(self, option, index):
+        return self.window.gallery.gridSize()
+
+    def paint(self, painter, option, index):
+        path = index.data(GalleryModel.PathRole)
+        active = index.data(GalleryModel.ActiveRole)
+        selected = index == self.window.gallery.currentIndex()
+        rect = QRectF(option.rect.adjusted(4, 4, -4, -4))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#2866ce" if selected else "#dae3ef"), 2 if selected else 1))
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawRoundedRect(rect, 10, 10)
+
+        cover = rect.adjusted(6, 6, -6, -34)
+        mask = QPainterPath()
+        mask.addRoundedRect(cover, 6, 6)
+        painter.save()
+        painter.setClipPath(mask)
+        painter.fillRect(cover, QColor("#e8edf5"))
+        pixmap = self.window.thumbnail(path)
+        if pixmap:
+            painter.drawPixmap(cover.toRect(), pixmap, pixmap.rect())
+        painter.restore()
+
+        caption = rect.adjusted(9, rect.height() - 30, -9, -3)
+        painter.setPen(QColor("#15253a"))
+        painter.drawText(caption, Qt.AlignmentFlag.AlignVCenter,
+                         option.fontMetrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle,
+                                                       int(caption.width())))
+        if active:
+            pill = QRectF(cover.left() + 5, cover.top() + 5, 66, 23)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#174da4"))
+            painter.drawRoundedRect(pill, 6, 6)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, "正在使用")
+        painter.restore()
+
+
+class GalleryView(QListView):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.viewport().width()
+        columns = max(1, width // 165)
+        card_width = max(1, (width - 12) // columns)
+        self.setGridSize(QSize(card_width, round(card_width * .61) + 38))
+
+
+class Window(QMainWindow):
+    completed = Signal(str, object, object)
+
+    def __init__(self):
+        super().__init__()
+        self.settings = DEFAULTS | load_json(SETTINGS, {})
+        self.current = load_json(STATE, {}).get("current")
+        self.selected = None
+        self.pending = False
+        self.closing = False
+        self.deadline = None
+        self.preview_token = 0
+        self.preview_pixmap = None
+        self.cache = OrderedDict()
+        self.inflight = set()
+        self.rotation_worker = ThreadPoolExecutor(max_workers=1)
+        self.image_worker = ThreadPoolExecutor(max_workers=2)
+        self.completed.connect(self.on_completed, Qt.ConnectionType.QueuedConnection)
+        self.setWindowTitle(f"壁纸轮换器 {VERSION}")
+        self.setWindowIcon(app_icon())
+        self.resize(1120, 750)
+        self.setMinimumSize(760, 535)
+        self.build()
+        self.init_tray()
+        self.thumbnail_retry = QTimer(self, interval=40, singleShot=True)
+        self.thumbnail_retry.timeout.connect(self.gallery.viewport().update)
+        self.clock = QTimer(self, interval=250)
+        self.clock.timeout.connect(self.tick)
+        self.refresh_library()
+        self.show_current()
+        self.reset_deadline()
+        self.clock.start()
+        self.tick()
+
+    def build(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        shell = layout_for(central, QVBoxLayout, spacing=0)
+
+        header = QFrame(objectName="header")
+        tools = layout_for(header, QHBoxLayout, (16, 9, 20, 9), 9)
+        collapse = button("☰", self.toggle_sidebar)
+        collapse.setAccessibleName("展开或收起侧栏")
+        collapse.setToolTip("展开或收起侧栏")
+        tools.addWidget(collapse)
+        tools.addWidget(label("壁纸轮换器", "brand"))
+        tools.addStretch()
+        self.status = label("", "status")
+        tools.addWidget(self.status)
+        self.play_button = button("开始", self.toggle_running)
+        self.next_button = button("下一张", self.change, accent=True)
+        tools.addWidget(self.play_button)
+        tools.addWidget(self.next_button)
+        more = QPushButton("⋯")
+        more.setAccessibleName("更多操作")
+        menu = QMenu(more)
+        menu.addAction("退出", self.request_exit)
+        more.setMenu(menu)
+        tools.addWidget(more)
+        shell.addWidget(header)
+
+        body = QWidget(objectName="workspace")
+        row = layout_for(body, QHBoxLayout, spacing=0)
+        self.sidebar = QFrame(objectName="sidebar")
+        nav_layout = layout_for(self.sidebar, QVBoxLayout, (10, 20, 10, 10), 8)
+        self.nav = []
+        for index, (mark, name) in enumerate((("▦", "壁纸"), ("⚙", "设置"))):
+            item = button(name, lambda checked=False, page=index: self.show_page(page))
+            item.setCheckable(True)
+            item.setProperty("nav", True)
+            item.setAccessibleName(name)
+            item.setToolTip(name)
+            self.nav.append((item, mark, name))
+            nav_layout.addWidget(item)
+        nav_layout.addStretch()
+        nav_layout.addWidget(label(VERSION, "muted"), alignment=Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.sidebar)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.build_library())
+        self.pages.addWidget(self.build_settings())
+        row.addWidget(self.pages, 1)
+        shell.addWidget(body, 1)
+        self.notice = label("", "muted")
+        self.notice.setContentsMargins(20, 6, 20, 8)
+        self.notice.hide()
+        shell.addWidget(self.notice)
+        self.show_page(0)
+        self.update_sidebar()
+
+    def build_library(self):
+        page = QWidget()
+        outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19), 12)
+        heading = QHBoxLayout()
+        heading.addWidget(label("图片库", "title"))
+        self.count = label("", "muted")
+        heading.addWidget(self.count)
+        heading.addStretch()
+        self.preview_button = button("查看预览", self.open_compact_preview)
+        self.preview_button.hide()
+        heading.addWidget(self.preview_button)
+        heading.addWidget(button("刷新", self.refresh_library))
+        heading.addWidget(button("选择文件夹", self.choose_folder))
+        outer.addLayout(heading)
+
+        self.library_content = QHBoxLayout()
+        self.library_content.setSpacing(14)
+        self.gallery = GalleryView()
+        self.model = GalleryModel(self)
+        self.gallery.setModel(self.model)
+        self.gallery.setItemDelegate(CardDelegate(self))
+        self.gallery.setViewMode(QListView.ViewMode.IconMode)
+        self.gallery.setMovement(QListView.Movement.Static)
+        self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
+        self.gallery.setLayoutMode(QListView.LayoutMode.Batched)
+        self.gallery.setGridSize(QSize(178, 143))
+        self.gallery.setUniformItemSizes(True)
+        self.gallery.selectionModel().currentChanged.connect(self.select_path)
+        self.empty = label("选择一个本地图片文件夹开始浏览。", "muted")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gallery_stack = QStackedWidget()
+        self.gallery_stack.addWidget(self.gallery)
+        self.gallery_stack.addWidget(self.empty)
+        self.library_content.addWidget(self.gallery_stack, 1)
+
+        self.panel = QFrame(objectName="panel")
+        self.panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.panel.setMinimumWidth(235)
+        self.panel.setMaximumWidth(320)
+        detail = layout_for(self.panel, QVBoxLayout, (14, 14, 14, 14), 10)
+        self.detail_title = label("当前壁纸", "section")
+        detail.addWidget(self.detail_title)
+        self.preview = label("尚未应用壁纸", "preview")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumHeight(146)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        detail.addWidget(self.preview)
+        self.filename = label("", "section")
+        self.filename.setWordWrap(True)
+        detail.addWidget(self.filename)
+        self.current_label = label("", "muted")
+        self.current_label.setWordWrap(True)
+        detail.addWidget(self.current_label)
+        self.apply_button = button("设为壁纸", self.apply_selection, accent=True)
+        detail.addWidget(self.apply_button)
+        detail.addWidget(button("查看当前壁纸", self.show_current))
+        detail.addStretch()
+        self.library_content.addWidget(self.panel, 0)
+        outer.addLayout(self.library_content, 1)
+        self.preview_dialog = QDialog(self)
+        self.preview_dialog.setWindowTitle("壁纸预览")
+        self.preview_dialog.setMinimumWidth(310)
+        self.dialog_content = layout_for(self.preview_dialog, QVBoxLayout, (12, 12, 12, 12))
+        self.compact = False
+        return page
+
+    def build_settings(self):
+        page = QWidget()
+        outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19))
+        outer.addWidget(label("设置", "title"))
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.viewport().setObjectName("workspace")
+        form = QWidget(objectName="workspace")
+        form_layout = layout_for(form, QVBoxLayout)
+        panel = QFrame(objectName="panel")
+        panel.setMaximumWidth(560)
+        fields = layout_for(panel, QVBoxLayout, (20, 18, 20, 18), 9)
+        fields.addWidget(label("图片文件夹", "section"))
+        self.folder_label = label(self.settings["folder"] or "尚未选择", "muted")
+        self.folder_label.setWordWrap(True)
+        fields.addWidget(self.folder_label)
+        fields.addWidget(button("选择文件夹", self.choose_folder),
+                         alignment=Qt.AlignmentFlag.AlignLeft)
+        for title, key, choices in (("轮换方式", "mode", MODES),
+                                    ("显示方式", "display", DISPLAYS)):
+            fields.addSpacing(7)
+            fields.addWidget(label(title, "section"))
+            combo = QComboBox()
+            combo.addItems(choices)
+            combo.setCurrentText(self.settings[key])
+            combo.currentTextChanged.connect(lambda value, option=key: self.set_option(option, value))
+            fields.addWidget(combo)
+        fields.addSpacing(7)
+        fields.addWidget(label("轮换间隔", "section"))
+        interval = QSpinBox()
+        interval.setRange(1, 1440)
+        interval.setSuffix(" 分钟")
+        interval.setValue(self.settings["minutes"])
+        interval.setKeyboardTracking(False)
+        interval.valueChanged.connect(lambda value: self.set_option("minutes", value))
+        fields.addWidget(interval)
+        hint = label("使用「填充」时，请在 Windows 个性化背景设置中选择「填充」。", "muted")
+        hint.setWordWrap(True)
+        fields.addWidget(hint)
+        form_layout.addWidget(panel)
+        form_layout.addStretch()
+        scroll.setWidget(form)
+        outer.addWidget(scroll)
+        return page
+
+    def init_tray(self):
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip(f"壁纸轮换器 {VERSION}")
+        self.tray_menu = QMenu(self)
+        for title, callback in (("打开窗口", self.restore_window), ("下一张", self.change),
+                                ("暂停 / 恢复", self.toggle_running), ("退出", self.request_exit)):
+            action = QAction(title, self.tray_menu)
+            action.triggered.connect(callback)
+            self.tray_menu.addAction(action)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.tray_activated)
+        if self.tray.isSystemTrayAvailable():
+            self.tray.show()
+        else:
+            self.report("系统托盘当前不可用，关闭窗口会最小化到任务栏。")
+
+    def tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.restore_window()
+
+    def restore_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if hasattr(self, "tray") and self.isMinimized() and self.tray.isVisible():
+            QTimer.singleShot(0, self.hide_if_minimized)
+
+    def hide_if_minimized(self):
+        if self.isMinimized():
+            self.preview_dialog.hide()
+            self.hide()
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.preview_dialog.hide()
+        if self.tray.isVisible():
+            self.hide()
+        else:
+            self.showMinimized()
+
+    def request_exit(self):
+        self.closing = True
+        if not self.pending:
+            self.finish_exit()
+
+    def finish_exit(self):
+        self.clock.stop()
+        self.tray.hide()
+        self.rotation_worker.shutdown(wait=False, cancel_futures=True)
+        self.image_worker.shutdown(wait=False, cancel_futures=True)
+        QApplication.instance().quit()
+
+    def show_page(self, page):
+        self.pages.setCurrentIndex(page)
+        for index, (item, _, _) in enumerate(self.nav):
+            item.setChecked(index == page)
+
+    def update_sidebar(self):
+        collapsed = self.settings["collapsed"]
+        self.sidebar.setFixedWidth(62 if collapsed else 158)
+        for item, mark, name in self.nav:
+            item.setProperty("compact", collapsed)
+            item.setText(mark if collapsed else f"{mark}   {name}")
+            item.style().unpolish(item)
+            item.style().polish(item)
+
+    def toggle_sidebar(self):
+        self.set_option("collapsed", not self.settings["collapsed"])
+        self.update_sidebar()
+
+    def report(self, message):
+        self.notice.setText(message.splitlines()[0])
+        self.notice.setToolTip(message)
+        self.notice.setVisible(bool(message))
+        logging.info("%s", message)
+
+    def set_option(self, key, value):
+        self.settings[key] = value
+        try:
+            save_json(SETTINGS, self.settings)
+        except OSError as error:
+            self.report(f"设置未保存：{error}")
+        if key in ("running", "minutes", "folder"):
+            self.reset_deadline()
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹", self.settings["folder"])
+        if folder:
+            self.set_option("folder", folder)
+            self.folder_label.setText(folder)
+            self.refresh_library()
+
+    def refresh_library(self):
+        try:
+            folder = self.settings["folder"]
+            paths = scan_images(folder) if folder else []
+        except OSError as error:
+            self.report(f"无法读取目录：{error}")
+            paths = []
+        self.cache.clear()
+        self.model.replace(paths)
+        self.gallery_stack.setCurrentIndex(0 if paths else 1)
+        self.empty.setText("此目录没有支持的图片。" if self.settings["folder"]
+                           else "选择一个本地图片文件夹开始浏览。")
+        self.count.setText(f"{len(paths)} 张")
+        self.show_current()
+
+    def current_path(self):
+        return Path(self.current["original"]) if self.current else None
+
+    def show_current(self):
+        self.gallery.setCurrentIndex(QModelIndex())
+        self.selected = None
+        path = self.current_path()
+        self.detail_title.setText("当前壁纸")
+        self.filename.setText(path.name if path else "")
+        self.current_label.setText("已应用到桌面" if path else "选择一张图片进行预览。")
+        self.apply_button.setEnabled(False)
+        if path and Path(self.current["bitmap"]).is_file():
+            self.start_preview(Path(self.current["bitmap"]), True,
+                               self.current["display"] == DISPLAYS[0])
+        else:
+            self.preview_token += 1
+            self.preview_pixmap = None
+            self.preview.clear()
+            self.preview.setText("尚未应用壁纸" if not path else "预览缓存不可用")
+
+    def select_path(self, index, previous):
+        if not index.isValid():
+            return
+        self.selected = index.data(GalleryModel.PathRole)
+        self.detail_title.setText("图片预览")
+        self.filename.setText(self.selected.name)
+        self.current_label.setText("正在使用" if self.selected == self.current_path()
+                                   else "预览不会更改桌面壁纸。")
+        self.apply_button.setEnabled(False)
+        self.start_preview(self.selected, False, False)
+        self.open_compact_preview()
+
+    def open_compact_preview(self):
+        if self.compact and self.isVisible():
+            self.preview_dialog.show()
+            self.paint_preview()
+
+    def arrange_preview(self):
+        compact = self.width() < 880
+        if compact == self.compact:
+            return
+        self.compact = compact
+        self.preview_button.setVisible(compact)
+        if compact:
+            self.dialog_content.addWidget(self.panel)
+        else:
+            self.preview_dialog.hide()
+            self.library_content.addWidget(self.panel)
+        self.panel.show()
+
+    def start_preview(self, path, applied, cropped):
+        self.preview_token += 1
+        self.preview_pixmap = None
+        self.preview.clear()
+        self.preview.setText("正在读取…")
+        self.submit(self.image_worker, "preview", self.preview_token,
+                    make_preview, path, applied, cropped)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview_dialog"):
+            self.arrange_preview()
+            self.paint_preview()
+
+    def paint_preview(self):
+        if self.preview_pixmap:
+            self.preview.setPixmap(self.preview_pixmap.scaled(
+                self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    def thumbnail(self, path):
+        if path in self.cache:
+            self.cache.move_to_end(path)
+            return self.cache[path]
+        if path not in self.inflight and self.isVisible() and not self.isMinimized():
+            if len(self.inflight) < 16:
+                self.inflight.add(path)
+                self.submit(self.image_worker, "thumbnail", path, make_thumbnail, path)
+        return None
+
+    def submit(self, executor, kind, key, function, *args):
+        future = executor.submit(function, *args)
+        future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
+
+    def on_completed(self, kind, key, future):
+        if kind == "thumbnail":
+            self.inflight.discard(key)
+            try:
+                self.cache[key] = QPixmap.fromImage(future.result())
+            except Exception:
+                self.cache[key] = None
+            while len(self.cache) > 96:
+                self.cache.popitem(last=False)
+            self.model.refresh_path(key)
+            if self.isVisible() and not self.isMinimized():
+                self.thumbnail_retry.start()
+            return
+        if kind == "preview":
+            if key == self.preview_token:
+                try:
+                    self.preview_pixmap = QPixmap.fromImage(future.result())
+                    self.paint_preview()
+                    self.apply_button.setEnabled(bool(self.selected) and not self.pending)
+                except Exception as error:
+                    self.preview.setText("无法预览此图片")
+                    self.report(str(error))
+            return
+        self.pending = False
+        self.next_button.setEnabled(True)
+        self.apply_button.setEnabled(bool(self.selected) and self.preview_pixmap is not None)
+        try:
+            old = self.current_path()
+            self.current, skipped, warning = future.result()
+            self.model.refresh_path(old)
+            self.model.refresh_path(self.current_path())
+            for skip in skipped:
+                logging.info("跳过 %s", skip)
+            self.show_current()
+            self.report(warning or ("已更换壁纸" + (f"，跳过 {len(skipped)} 张" if skipped else "")))
+        except Exception as error:
+            self.report(str(error))
+        if self.closing:
+            self.finish_exit()
+        else:
+            self.reset_deadline()
+
+    def apply_selection(self):
+        if self.selected:
+            self.change(selected=self.selected)
+
+    def change(self, checked=False, selected=None):
+        if self.pending or self.closing:
+            return
+        if not self.settings["folder"]:
+            self.restore_window()
+            self.show_page(1)
+            self.report("请先选择图片文件夹。")
+            return
+        self.pending = True
+        self.deadline = None
+        self.next_button.setEnabled(False)
+        self.apply_button.setEnabled(False)
+        self.submit(self.rotation_worker, "rotation", None, rotate_once, self.settings.copy(), selected)
+        self.tick()
+
+    def reset_deadline(self):
+        self.deadline = (time.monotonic() + self.settings["minutes"] * 60
+                         if self.settings["running"] and self.settings["folder"] else None)
+
+    def toggle_running(self):
+        if not self.settings["folder"]:
+            self.restore_window()
+            self.show_page(1)
+            self.report("请先选择图片文件夹。")
+            return
+        self.set_option("running", not self.settings["running"])
+        self.tick()
+
+    def tick(self):
+        if not self.pending and self.deadline is not None and self.deadline <= time.monotonic():
+            self.change()
+        self.play_button.setText("暂停" if self.settings["running"] else "开始")
+        if self.pending:
+            self.status.setText("正在更换")
+        elif self.deadline is not None:
+            remaining = max(0, int(self.deadline - time.monotonic()))
+            self.status.setText(f"下次切换 {remaining // 60:02d}:{remaining % 60:02d}")
+        else:
+            self.status.setText("已暂停")
+
+
+def main():
+    DATA.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, handlers=[
+        RotatingFileHandler(DATA / "app.log", maxBytes=512_000, backupCount=1, encoding="utf-8")
+    ])
+    configure_dpi()
+    app = QApplication(sys.argv)
+    app.setApplicationName("WallpaperRotator")
+    app.setApplicationVersion(VERSION)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLESHEET)
+    try:
+        window = Window()
+        window.show()
+        return app.exec()
+    except Exception as error:
+        logging.exception("应用启动失败")
+        QMessageBox.critical(None, f"壁纸轮换器 {VERSION}", str(error))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
