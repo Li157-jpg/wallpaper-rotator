@@ -6,17 +6,19 @@ import random
 import re
 from contextlib import contextmanager
 from ctypes import wintypes
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from uuid import uuid4
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.12"
+VERSION = "V0.13"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
-CACHE = DATA / "cache"
+CACHE = Path(__file__).resolve().parents[1] / "cache"
+# Bump this when the rendered pixels change, including changes to the blur algorithm.
+CACHE_FORMAT_VERSION = 1
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
 DISPLAYS = ("填充", "完整显示 + 边缘渐变")
@@ -149,6 +151,32 @@ def render(frame, display, size):
     return base.convert("RGB")
 
 
+def cache_path(source, file_info, display, size):
+    key = (
+        CACHE_FORMAT_VERSION, os.path.normcase(str(source)),
+        file_info.st_size, file_info.st_mtime_ns, file_info.st_ctime_ns,
+        display, size,
+    )
+    digest = sha256(json.dumps(key).encode("utf-8")).hexdigest()
+    return CACHE / f"wallpaper-{digest}.bmp"
+
+
+def save_bitmap(image, output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            image.save(stream, format="BMP")
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def configure_dpi():
     try:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -238,22 +266,24 @@ def rotate_once(settings, selected=None):
         if selected:
             order = [selected.name]
         skipped = []
+        display = settings["display"]
+        size = screen_size()
         for name in order:
             path = paths[name]
             try:
-                frame = open_frame(path)
+                info = path.stat()
+                output = cache_path(path, info, display, size)
+                cached = output.is_file()
+                if not cached:
+                    frame = open_frame(path)
+                    if cache_path(path, path.stat(), display, size) != output:
+                        raise ValueError("图片在读取时发生变化")
             except IMAGE_ERRORS as error:
                 skipped.append(f"{name}: {error}")
                 continue
-            rendered = render(frame, settings["display"], screen_size())
-            CACHE.mkdir(parents=True, exist_ok=True)
-            output = CACHE / f"wallpaper-{uuid4().hex}.bmp"
-            try:
-                rendered.save(output)
-                set_wallpaper(output)
-            except BaseException:
-                output.unlink(missing_ok=True)
-                raise
+            if not cached:
+                save_bitmap(render(frame, display, size), output)
+            set_wallpaper(output)
 
             remaining = [item for item in pending if item != name
                          and item not in order[:order.index(name)]]
@@ -265,13 +295,6 @@ def rotate_once(settings, selected=None):
                 save_json(STATE, state)
             except OSError as error:
                 warning = f"壁纸已更换，轮换进度未保存：{error}"
-            else:
-                for old in CACHE.glob("wallpaper-*.bmp"):
-                    if old != output:
-                        try:
-                            old.unlink()
-                        except OSError:
-                            pass
             return state["current"], skipped, warning
         raise ValueError("没有可解码的图片\n" + "\n".join(skipped[:5]))
 

@@ -7,7 +7,7 @@ using System.Windows.Forms;
 
 internal static class Launcher
 {
-    private const string Title = "壁纸轮换器 V0.12";
+    private const string Title = "壁纸轮换器 V0.13";
     private const string MutexName = @"Local\WallpaperRotator.Application";
     private const string ActivateName = @"Local\WallpaperRotator.Activate";
 

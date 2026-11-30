@@ -12,7 +12,7 @@
 - `app/instance.py` 使用 Windows 会话内的命名互斥量与事件保持单实例。启动器直接给已有程序发恢复窗口的信号。命名对象名称跨版本沿用，须与 `Launcher.cs` 一致。
 - `app/rotation.py` 负责扫描、选图、图片转换、渐变、缓存与 Windows 壁纸 API 调用。应用版本常量也在这里。
 - `Launcher.cs` 编译为 `WallpaperRotator.exe`。EXE 只负责启动旁边目录里的 Python 应用，优先使用 `runtime\pythonw.exe`，其次查找本机 Python。
-- 依赖见 `requirements.txt`。`app/vendor` 可保存本地随附的依赖。设置、状态、缓存和日志存放在 `%LOCALAPPDATA%\WallpaperRotator`。
+- 依赖见 `requirements.txt`。`app/vendor` 可保存本地随附的依赖。设置、状态和日志存放在 `%LOCALAPPDATA%\WallpaperRotator`。传给 Windows 的 BMP 存在项目根目录的 `cache/`，生成文件不提交。发新版时随项目保留本地缓存，渲染效果有变化时递增 `CACHE_FORMAT_VERSION`。
 
 ## 交互约定
 
