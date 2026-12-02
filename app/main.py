@@ -31,9 +31,10 @@ from PySide6.QtWidgets import (
 )
 
 from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
-                      PreviewChangedError, available_displays, change_imports, configure_dpi,
+                      PreviewChangedError, cached_bitmap, change_imports, configure_dpi,
                       delete_variant, install_bundled_sample, load_json, marked_sources,
-                      normalize_display, open_frame, prepare_bitmap, remove_selection, rotate_once, save_json,
+                      normalize_display, open_frame, prepare_bitmap, regenerate_variant,
+                      remove_selection, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
 
 STYLESHEET = """
@@ -46,6 +47,7 @@ QMainWindow, #workspace { background: #f4f6fa; }
 QScrollArea#variantPicker { background: #ffffff; border: 1px solid #cbd7e6; border-radius: 10px; }
 QToolButton#variantChoice { background: #f4f6fa; border: 1px solid #d8e1ee; border-radius: 8px; padding: 3px; }
 QToolButton#variantChoice:hover, QToolButton#variantChoice:checked { background: #e7effd; border-color: #2764c5; }
+QToolButton#variantChoice[empty="true"] { border-style: dashed; color: #51657c; }
 QToolButton#trashButton { background: #ffffff; border: 1px solid #d8e1ee; border-radius: 13px; }
 QToolButton#trashButton:hover { background: #fdeced; border-color: #e0a3a6; }
 #brand { font-size: 17px; font-weight: 700; }
@@ -57,6 +59,9 @@ QToolButton#trashButton:hover { background: #fdeced; border-color: #e0a3a6; }
 QPushButton { padding: 8px 13px; background: #ffffff; border: 1px solid #d8e1ee;
               border-radius: 8px; min-height: 17px; }
 QPushButton:hover { background: #edf4fc; border-color: #bdd1ea; }
+QPushButton#bulkDelete { background: #f05b5b; border-color: #d84b4b; color: #000000; font-weight: 700; }
+QPushButton#bulkDelete:hover { background: #ff7575; }
+QPushButton#bulkDelete:disabled { background: #f4b7b7; border-color: #e6a3a3; }
 QPushButton:focus, QSpinBox:focus { border-color: #2764c5; }
 QPushButton:disabled { background: #eef2f6; color: #65758b; }
 QPushButton[accent="true"] { background: #1d5dc2; border-color: #1d5dc2; color: white; }
@@ -262,8 +267,11 @@ def make_wallpaper_preview(path, display, size):
 
 def make_variant_choices(path, size):
     choices = []
-    for display in available_displays(path):
-        bitmap = prepare_bitmap(path, display, size)
+    for display, suffix in VARIANTS.items():
+        bitmap = cached_bitmap(path, display, size)
+        if bitmap is None:
+            choices.append((display, f"{path.stem}-{suffix}.bmp", None))
+            continue
         with Image.open(bitmap) as image:
             thumbnail = ImageOps.contain(image, (340, 140), Image.Resampling.LANCZOS)
             choices.append((display, bitmap.name, to_image(thumbnail)))
@@ -464,7 +472,7 @@ class CardDelegate(QStyledItemDelegate):
             font.setPixelSize(18)
             painter.setFont(font)
             painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, "♥" if active else "♡")
-        if not self.view.stars:
+        if not self.view.stars and path != self.window.bundled_sample:
             circle = trash_rect(option.rect)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#ffffff"))
@@ -500,6 +508,8 @@ class GalleryView(QListView):
         bounds = star_rect if self.stars else trash_rect
         if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
                 and bounds(self.visualRect(index)).contains(event.position())):
+            if not self.stars and index.data(GalleryModel.PathRole) == self.model().window.bundled_sample:
+                return QModelIndex()
             return index
         return QModelIndex()
 
@@ -598,6 +608,8 @@ class Window(QMainWindow):
         self.selected_display = None
         self.selected_variants = set()
         self.deleting = False
+        self.generating_variant = None
+        self.bundled_sample = None
         self.picker_source = None
         self.picker_token = 0
         self.picker_open = False
@@ -633,7 +645,7 @@ class Window(QMainWindow):
         self.clock = QTimer(self, interval=250)
         self.clock.timeout.connect(self.tick)
         try:
-            install_bundled_sample()
+            self.bundled_sample = install_bundled_sample()
         except (OSError, ValueError) as error:
             self.report(f"无法加入内置示例壁纸：{error}")
         self.refresh_library()
@@ -713,6 +725,7 @@ class Window(QMainWindow):
         heading.addWidget(self.count)
         heading.addStretch()
         self.delete_button = button("删除", self.delete_selected)
+        self.delete_button.setObjectName("bulkDelete")
         self.delete_button.setEnabled(False)
         heading.addWidget(self.delete_button)
         heading.addWidget(button("刷新", self.refresh_library))
@@ -941,7 +954,7 @@ class Window(QMainWindow):
 
     def show_page(self, page):
         if page != 0:
-            self.close_picker()
+            self.close_picker(immediate=True)
         self.pages.setCurrentIndex(page)
         for index, (item, _, _) in enumerate(self.nav):
             item.setChecked(index == page)
@@ -1153,29 +1166,39 @@ class Window(QMainWindow):
 
     def load_picker(self):
         self.picker_token += 1
-        self.build_picker([], message="正在生成成品…")
+        self.build_picker([])
         self.submit(self.rotation_worker, "picker", self.picker_token,
                     make_variant_choices, self.picker_source, screen_size())
 
-    def build_picker(self, choices, message="没有可用的成品壁纸"):
+    def build_picker(self, choices):
         content = QWidget()
         layout = layout_for(content, QVBoxLayout, (5, 5, 5, 5), 5)
         if not choices:
-            layout.addWidget(label(message, "muted"))
+            choices = [(display, f"{self.picker_source.stem}-{suffix}.bmp", None)
+                       for display, suffix in VARIANTS.items()]
         for display, name, image in choices:
             choice = VariantCard(self.trash_icon, name)
             choice.setProperty("wallpaperDisplay", display)
+            choice.setProperty("empty", image is None)
             choice.setChecked((self.picker_source, display) in self.selected_variants)
             choice.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             choice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             width = max(35, self.picker.width() - 34)
             choice.setIconSize(QSize(width, max(28, min(120, width * 9 // 16))))
-            choice.setIcon(QIcon(QPixmap.fromImage(image)))
-            choice.setText(f"{VARIANTS[display]} · {display.split(' + ')[-1]}")
+            title = f"{VARIANTS[display]} · {display.split(' + ')[-1]}"
             choice.setToolTip(name)
             source = self.picker_source
-            choice.clicked.connect(lambda checked, value=display, caption=name:
-                                   self.select_variant(value, caption, checked))
+            if image is None:
+                choice.setCheckable(False)
+                choice.setText(f"{title}\n点击生成")
+                choice.trash.hide()
+                choice.clicked.connect(lambda checked=False, path=source, value=display:
+                                       self.generate_variant(path, value))
+            else:
+                choice.setIcon(QIcon(QPixmap.fromImage(image)))
+                choice.setText(title)
+                choice.clicked.connect(lambda checked, value=display, caption=name:
+                                       self.select_variant(value, caption, checked))
             layout.addWidget(choice)
             choice.trash.clicked.connect(lambda checked=False, path=source, value=display:
                                          self.remove_variant(path, value))
@@ -1209,10 +1232,19 @@ class Window(QMainWindow):
         self.submit(self.rotation_worker, "variant_delete", (source, display),
                     delete_variant, source, display)
 
+    def generate_variant(self, source, display):
+        if self.generating_variant is not None or self.deleting or self.closing:
+            return
+        self.generating_variant = (source, display)
+        self.report(f"正在生成成品 {VARIANTS[display]}…")
+        self.submit(self.rotation_worker, "variant_generate", self.generating_variant,
+                    regenerate_variant, source, display, screen_size())
+
     def update_delete_button(self, *_):
         self.delete_button.setEnabled(
             not self.deleting and not self.importing
-            and (bool(self.gallery.selectedIndexes()) or bool(self.selected_variants))
+            and (any(index.data(GalleryModel.PathRole) != self.bundled_sample
+                     for index in self.gallery.selectedIndexes()) or bool(self.selected_variants))
         )
 
     def select_pickers_in_box(self, rect):
@@ -1223,6 +1255,8 @@ class Window(QMainWindow):
                             self.picker.viewport().size())
             modes = set()
             for card in self.picker.widget().findChildren(VariantCard):
+                if card.property("empty"):
+                    continue
                 target = QRect(card.mapToGlobal(card.rect().topLeft()), card.size()).intersected(visible)
                 selected = bounds.intersects(target)
                 card.setChecked(selected)
@@ -1238,6 +1272,7 @@ class Window(QMainWindow):
         self.submit_delete(originals, list(self.selected_variants))
 
     def submit_delete(self, originals, variants):
+        originals = [path for path in originals if path != self.bundled_sample]
         if self.deleting or self.closing or self.importing or not (originals or variants):
             return
         self.deleting = True
@@ -1261,6 +1296,7 @@ class Window(QMainWindow):
             if choice.iconSize() != icon_size:
                 choice.setIconSize(icon_size)
                 choice.position_trash()
+            choice.setMinimumHeight(icon_size.height() + 32)
         height = min(self.picker.widget().sizeHint().height() + 4,
                      max(0, self.centralWidget().height() - anchor.y() - 4))
         self.picker.setGeometry(anchor.x() + 4, anchor.y() + 1,
@@ -1276,7 +1312,14 @@ class Window(QMainWindow):
         self.picker_motion.setEndValue(target)
         self.picker_motion.start()
 
-    def close_picker(self):
+    def close_picker(self, immediate=False):
+        if immediate:
+            self.picker_open = False
+            self.picker_motion.stop()
+            self.picker_progress = 0.0
+            self.picker_token += 1
+            self.finish_picker_motion()
+            return
         if self.picker_open:
             self.picker_open = False
             self.move_picker_to(0.0)
@@ -1348,6 +1391,16 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "variant_generate":
+            self.generating_variant = None
+            try:
+                future.result()
+                if self.picker_open and self.picker_source == key[0]:
+                    self.load_picker()
+                self.report(f"已生成成品 {VARIANTS[key[1]]}")
+            except Exception as error:
+                self.report(f"生成成品失败：{error}")
+            return
         if kind == "bulk_delete":
             self.deleting = False
             try:
@@ -1370,7 +1423,7 @@ class Window(QMainWindow):
                 try:
                     self.build_picker(future.result())
                 except Exception as error:
-                    self.build_picker([], message="无法读取成品")
+                    self.build_picker([])
                     self.report(str(error))
             return
         if kind == "variant_delete":

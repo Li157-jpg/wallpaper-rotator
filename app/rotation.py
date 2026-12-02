@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.25"
+VERSION = "V0.26"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -152,8 +152,6 @@ def import_images(folder, selected):
 
 def install_bundled_sample():
     records = load_json(LIBRARY / ".sources.json", {})
-    if records.get(source_key(BUNDLED_SAMPLE)) is False:
-        return None
     existing = recorded_copy(records, BUNDLED_SAMPLE)
     if existing:
         return existing
@@ -184,10 +182,10 @@ def remove_library_image(destination):
     group = cache_group(destination)
     index = LIBRARY / ".sources.json"
     records = load_json(index, {})
+    bundled = recorded_copy(records, BUNDLED_SAMPLE)
+    if bundled is not None and bundled.resolve() == destination.resolve():
+        raise ValueError("内置示例壁纸不能移除")
     updated = {key: value for key, value in records.items() if value != destination.name}
-    builtin = source_key(BUNDLED_SAMPLE)
-    if records.get(builtin) == destination.name:
-        updated[builtin] = False
     CACHE.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".remove-", dir=LIBRARY) as staging, (
         TemporaryDirectory(prefix=".remove-", dir=CACHE)
@@ -438,10 +436,23 @@ class PreviewChangedError(ValueError):
     """The rendered image has changed since it was previewed."""
 
 
-def prepare_bitmap(source, display, size):
+def cached_bitmap(source, display, size):
+    if display not in available_displays(source):
+        return None
+    path = cache_path(source, source.stat(), display, size)
+    return path if path.is_file() else None
+
+
+def regenerate_variant(source, display, size):
+    bitmap = prepare_bitmap(source, display, size, restore=True)
+    (cache_group(source) / f".removed-{VARIANTS[display]}").unlink(missing_ok=True)
+    return bitmap
+
+
+def prepare_bitmap(source, display, size, *, restore=False):
     display = normalize_display(display)
     try:
-        if display not in available_displays(source):
+        if not restore and display not in available_displays(source):
             raise ValueError("该版本已删除")
         output = cache_path(source, source.stat(), display, size)
         if output.is_file():
