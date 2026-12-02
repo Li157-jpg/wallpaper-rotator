@@ -1,4 +1,4 @@
-# 壁纸轮换器 V0.27
+# 壁纸轮换器 V0.28
 
 Wallpaper Rotator 是一款适用于 Windows 的本地壁纸轮换工具。你可以把喜欢的图片导入壁纸库，预览它们在屏幕上的实际效果，再手动设置或定时轮换。图片会等比例完整显示，空余区域可选择边缘渐变或模糊。无需联网或登录。
 
@@ -6,10 +6,10 @@ Wallpaper Rotator 是一款适用于 Windows 的本地壁纸轮换工具。你�
 
 在 Windows x64 上完整解压下载包。电脑尚未准备好 Python 环境时：
 
-1. 双击 `SetupRuntime.exe`，等待下载安装完成。需要联网，并确保解压目录可写。
-2. 双击 `WallpaperRotator.exe` 启动。安装器把嵌入式 Python、Pillow 和 PySide6 安装到项目的 `runtime/`，无需设置系统 PATH。
+1. 双击 `SetupRuntime.exe`，等待下载安装完成。升级已有版本时，先退出正在运行的壁纸轮换器，再运行新版安装器以补齐裁剪依赖。需要联网，并确保解压目录可写。
+2. 双击 `WallpaperRotator.exe` 启动。安装器把嵌入式 Python、Pillow、PySide6 和裁剪依赖 安装到项目的 `runtime/`，无需设置系统 PATH。
 
-已经配置 Python 3.10 或更新版本的开发者，也可以从项目目录执行：
+已经配置 Python 3.12 或更新版本的开发者，也可以从项目目录执行：
 
 ```powershell
 py -m pip install -r requirements.txt

@@ -16,24 +16,30 @@ def open_image(path):
         return ImageOps.exif_transpose(source).convert("RGBA")
 
 
+def canvas_bounds(size):
+    width, height = size
+    limit = max(size)
+    return -((limit - width) // 2), -((limit - height) // 2), limit, limit
+
+
 def constrain_box(box, size, ratio=None, by_height=False):
-    """Clamp to the width-square limit while allowing white padding outside the image."""
-    limit, image_height = size
+    """Clamp to the centered square while allowing white padding outside the image."""
+    left, top, limit, _ = canvas_bounds(size)
     width = max(1, min(limit, box.width))
     height = max(1, min(limit, box.height))
     if ratio:
         width = height * ratio if by_height else width
         width = max(1, round(min(limit, limit * ratio, width)))
         height = max(1, min(limit, round(width / ratio)))
-    x = max(1 - width, min(limit - 1, box.x))
-    y = max(1 - height, min(image_height - 1, box.y))
+    x = max(left, min(left + limit - width, box.x))
+    y = max(top, min(top + limit - height, box.y))
     return CropBox(x, y, width, height)
 
 
 def crop_image(path, box):
     image = open_image(path)
-    if min(box.width, box.height) < 1 or max(box.width, box.height) > image.width:
-        raise ValueError("裁剪框的宽和高必须在原图宽度范围内")
+    if min(box.width, box.height) < 1 or max(box.width, box.height) > max(image.size):
+        raise ValueError("裁剪框的宽和高必须在原图最长边范围内")
     result = Image.new("RGBA", (box.width, box.height), "white")
     area = (max(0, box.x), max(0, box.y),
             min(image.width, box.x + box.width), min(image.height, box.y + box.height))

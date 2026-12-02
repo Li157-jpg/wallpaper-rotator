@@ -714,7 +714,7 @@ class Window(QMainWindow):
         self.pages.addWidget(self.build_library())
         self.pages.addWidget(self.build_import())
         self.pages.addWidget(self.build_settings())
-        self.workbench = Workbench(screen_size)
+        self.workbench = Workbench(screen_size, IntervalSpinBox)
         self.workbench.finish_requested.connect(self.finish_workbench)
         self.pages.addWidget(self.workbench)
         self.sync_online_page()

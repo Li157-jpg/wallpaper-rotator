@@ -1,12 +1,16 @@
 """Qt crop workspace. File processing lives in image_tools."""
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QSignalBlocker
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PIL import Image
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal, QSignalBlocker
+from PySide6.QtGui import QColor, QImage, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QFrame, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGridLayout,
+    QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from image_tools.crop import CropBox, constrain_box, crop_image, open_image
+import pyqtgraph as pg
+
+from image_tools.crop import CropBox, canvas_bounds, constrain_box, crop_image, open_image
 from image_tools.export import save_versioned
 
 
@@ -14,7 +18,9 @@ def load_crop_source(path):
     image = open_image(path)
     size = image.size
     image.thumbnail((1600, 1600))
-    preview = QImage(image.tobytes(), image.width, image.height, image.width * 4,
+    background = Image.new("RGBA", image.size, "white")
+    background.alpha_composite(image)
+    preview = QImage(background.tobytes(), image.width, image.height, image.width * 4,
                      QImage.Format.Format_RGBA8888).copy()
     return preview, size
 
@@ -23,98 +29,115 @@ def export_crop(source, box, original_name, directory):
     return save_versioned(crop_image(source, box), original_name, directory)
 
 
-class CropCanvas(QWidget):
-    changed = Signal(object, bool)
+class CropCanvas(pg.GraphicsView):
+    changed = Signal(object)
 
     def __init__(self):
-        super().__init__()
+        super().__init__(background="#edf1f7", useOpenGL=False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setMinimumSize(230, 240)
-        self.pixmap = None
+        self.setAccessibleName("裁剪画布")
         self.image_size = (1, 1)
         self.box = CropBox(0, 0, 1, 1)
-        self.ratio = None
-        self.drag = None
-        self.setAccessibleName("裁剪画布")
 
-    def transform(self):
-        width, height = self.image_size
+        self.view = pg.ViewBox(enableMouse=False, enableMenu=False, lockAspect=True,
+                               invertY=True)
+        self.setCentralItem(self.view)
+        self.view.disableAutoRange()
+        self.paper = QGraphicsRectItem()
+        self.paper.setPen(QPen(Qt.PenStyle.NoPen))
+        self.paper.setBrush(QColor("white"))
+        self.image = QGraphicsPixmapItem()
+        self.image.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.mask = QGraphicsPathItem()
+        self.mask.setPen(QPen(Qt.PenStyle.NoPen))
+        self.mask.setBrush(QColor(15, 22, 35, 110))
+        self.roi = pg.RectROI((0, 0), (1, 1), rotatable=False,
+                              pen=pg.mkPen("#2764c5", width=2),
+                              hoverPen=pg.mkPen("#2764c5", width=2),
+                              handlePen=pg.mkPen("#2764c5"),
+                              handleHoverPen=pg.mkPen("#174da4"))
+        for layer, item in enumerate((self.paper, self.image, self.mask, self.roi)):
+            self.view.addItem(item)
+            item.setZValue(layer)
+        self.ratio_locked = False
+        self.configure_handles(False)
+        self.roi.sigRegionChanged.connect(self.roi_changed)
+        self.roi.sigRegionChangeFinished.connect(self.snap_box)
+        self.empty = QLabel("从「我的壁纸」加入图片", self.viewport())
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setStyleSheet("color: #51657c; background: transparent;")
+        self.clear_image()
+
+    def configure_handles(self, locked):
+        for handle in self.roi.getHandles():
+            self.roi.removeHandle(handle)
+        for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            self.roi.addScaleHandle((x, y), (1 - x, 1 - y), lockAspect=locked)
+        self.ratio_locked = locked
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "empty"):
+            self.empty.setGeometry(self.viewport().rect())
+
+    def clear_image(self):
+        self.view.hide()
+        self.empty.setGeometry(self.viewport().rect())
+        self.empty.show()
+
+    def set_image(self, preview, size):
+        self.image_size = size
+        bounds = QRectF(*canvas_bounds(size))
+        self.image.setPixmap(QPixmap.fromImage(preview))
+        self.image.setTransform(QTransform.fromScale(size[0] / preview.width(),
+                                                      size[1] / preview.height()))
+        self.roi.maxBounds = bounds
+        self.view.setRange(rect=bounds, padding=0.045)
+        self.empty.hide()
+        self.view.show()
+
+    def set_box(self, box, ratio):
+        self.box = box
+        width, height = box.width, box.height
+        if ratio:
+            # Keep Qt's live geometry proportional between integer pixel updates.
+            width = min(width, height * ratio)
+            height = width / ratio
+        with QSignalBlocker(self.roi):
+            if self.ratio_locked != (ratio is not None):
+                self.configure_handles(ratio is not None)
+            self.roi.setPos((box.x, box.y), update=False)
+            self.roi.setSize((width, height), update=False)
+            self.roi.stateChanged(finish=False)
+        self.draw_mask()
+
+    def draw_mask(self):
+        path = QPainterPath()
+        path.addRect(QRectF(0, 0, *self.image_size))
         box = self.box
-        left, top = min(0, box.x), min(0, box.y)
-        right, bottom = max(width, box.x + box.width), max(height, box.y + box.height)
-        scale = max(.001, min((self.width() - 36) / (right - left),
-                              (self.height() - 36) / (bottom - top)))
-        origin = QPointF((self.width() - (right + left) * scale) / 2,
-                         (self.height() - (top + bottom) * scale) / 2)
-        return origin, scale
+        crop = QRectF(box.x, box.y, box.width, box.height)
+        keep = QPainterPath()
+        keep.addRect(crop)
+        self.paper.setRect(crop)
+        self.mask.setPath(path.subtracted(keep))
 
-    @staticmethod
-    def zone(box, origin, scale):
-        return QRectF(origin.x() + box.x * scale, origin.y() + box.y * scale,
-                      box.width * scale, box.height * scale)
+    def roi_changed(self):
+        pos, size = self.roi.pos(), self.roi.size()
+        box = CropBox(round(pos.x()), round(pos.y()), round(size.x()), round(size.y()))
+        self.box = constrain_box(box, self.image_size)
+        self.draw_mask()
+        self.changed.emit(self.box)
 
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.fillRect(self.rect(), QColor("#edf1f7"))
-            if self.pixmap is None:
-                painter.setPen(QColor("#51657c"))
-                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "从「我的壁纸」加入图片")
-                return
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            origin, scale = self.transform()
-            crop = self.zone(self.box, origin, scale)
-            image = self.zone(CropBox(0, 0, *self.image_size), origin, scale)
-            painter.fillRect(crop, QColor("white"))
-            painter.drawPixmap(image, self.pixmap, QRectF(self.pixmap.rect()))
-            kept = QPainterPath()
-            kept.addRect(crop)
-            whole = QPainterPath()
-            whole.addRect(image)
-            painter.fillPath(whole.subtracted(kept), QColor(15, 22, 35, 110))
-            painter.setPen(QPen(QColor("#2764c5"), 2))
-            painter.drawRect(crop)
-            for corner in (crop.topLeft(), crop.topRight(), crop.bottomLeft(), crop.bottomRight()):
-                painter.fillRect(QRectF(corner.x() - 4, corner.y() - 4, 8, 8), QColor("#2764c5"))
-
-    def mousePressEvent(self, event):
-        if self.pixmap is None or event.button() != Qt.MouseButton.LeftButton:
-            return
-        position = event.position()
-        origin, scale = self.transform()
-        rect = self.zone(self.box, origin, scale)
-        corners = ((rect.topLeft(), -1, -1), (rect.topRight(), 1, -1),
-                   (rect.bottomLeft(), -1, 1), (rect.bottomRight(), 1, 1))
-        for corner, horizontal, vertical in corners:
-            if (position - corner).manhattanLength() <= 14:
-                self.drag = (position, self.box, scale, horizontal, vertical)
-                return
-        if rect.contains(position):
-            self.drag = (position, self.box, scale, 0, 0)
-
-    def mouseMoveEvent(self, event):
-        if not self.drag:
-            return
-        point, box, scale, horizontal, vertical = self.drag
-        offset = (event.position() - point) / scale
-        dx, dy = round(offset.x()), round(offset.y())
-        if not horizontal:
-            self.changed.emit(CropBox(box.x + dx, box.y + dy, box.width, box.height), False)
-            return
-        width = max(1, min(self.image_size[0], box.width + horizontal * dx))
-        height = max(1, min(self.image_size[0], box.height + vertical * dy))
-        resized = constrain_box(CropBox(box.x, box.y, width, height), self.image_size,
-                                self.ratio, abs(dy) > abs(dx))
-        x = box.x + box.width - resized.width if horizontal < 0 else box.x
-        y = box.y + box.height - resized.height if vertical < 0 else box.y
-        self.changed.emit(CropBox(x, y, resized.width, resized.height), False)
-
-    def mouseReleaseEvent(self, event):
-        self.drag = None
+    def snap_box(self):
+        if not self.ratio_locked:
+            self.set_box(self.box, None)
 
 
 class Workbench(QWidget):
     finish_requested = Signal()
 
-    def __init__(self, screen_size):
+    def __init__(self, screen_size, spinbox_type):
         super().__init__()
         self.screen_size = screen_size
         self.source = None
@@ -127,7 +150,7 @@ class Workbench(QWidget):
         body = QHBoxLayout()
         body.setSpacing(14)
         self.canvas = CropCanvas()
-        self.canvas.changed.connect(self.update_box)
+        self.canvas.changed.connect(self.sync_fields)
         body.addWidget(self.canvas, 3)
         panel = QFrame(objectName="panel")
         side = QVBoxLayout(panel)
@@ -137,7 +160,8 @@ class Workbench(QWidget):
         self.inputs = {}
         for row, (key, caption) in enumerate((("width", "宽度 (px)"), ("height", "高度 (px)"),
                                              ("x", "位置 X (px)"), ("y", "位置 Y (px)"))):
-            field = QSpinBox()
+            field = spinbox_type()
+            field.installEventFilter(self)
             field.setAccessibleName(caption)
             field.setKeyboardTracking(False)
             field.valueChanged.connect(lambda value, name=key: self.read_inputs(name))
@@ -175,23 +199,24 @@ class Workbench(QWidget):
 
     def start_loading(self, source, origin):
         self.source, self.origin = source, origin
-        self.canvas.pixmap = None
-        self.canvas.update()
+        self.canvas.clear_image()
         self.message.setText("正在读取图片…")
         self.set_controls(False)
 
     def load_preview(self, preview, size):
-        self.canvas.pixmap = QPixmap.fromImage(preview)
-        self.canvas.image_size = size
-        self.canvas.ratio = self.ratio = None
+        self.canvas.set_image(preview, size)
+        self.ratio = None
         for button in self.presets.values():
             button.setChecked(False)
-        width, height = size
+        left, top, limit, _ = canvas_bounds(size)
         for key, field in self.inputs.items():
             with QSignalBlocker(field):
-                field.setRange(1, width) if key in ("width", "height") else field.setRange(
-                    1 - width, (width if key == "x" else height) - 1)
-        self.update_box(CropBox(0, 0, width, min(width, height)))
+                if key in ("width", "height"):
+                    field.setRange(1, limit)
+                else:
+                    start = left if key == "x" else top
+                    field.setRange(start, start + limit - 1)
+        self.update_box(CropBox(0, 0, *size))
         self.message.clear()
         self.set_controls(True)
 
@@ -201,16 +226,26 @@ class Workbench(QWidget):
         if checked and value is None:
             width, height = self.screen_size()
             value = width / height if height else None
-        self.canvas.ratio = self.ratio = value if checked else None
+        self.ratio = value if checked else None
         self.update_box(self.canvas.box)
 
     def read_inputs(self, changed):
         self.update_box(CropBox(**{key: field.value() for key, field in self.inputs.items()}),
                         changed == "height")
 
+    def eventFilter(self, watched, event):
+        if (watched in self.inputs.values() and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)):
+            watched.interpretText()
+            return True
+        return super().eventFilter(watched, event)
+
     def update_box(self, box, by_height=False):
-        self.canvas.box = constrain_box(box, self.canvas.image_size, self.ratio, by_height)
+        box = constrain_box(box, self.canvas.image_size, self.ratio, by_height)
+        self.canvas.set_box(box, self.ratio)
+        self.sync_fields(box)
+
+    def sync_fields(self, box):
         for key, field in self.inputs.items():
             with QSignalBlocker(field):
-                field.setValue(getattr(self.canvas.box, key))
-        self.canvas.update()
+                field.setValue(getattr(box, key))
