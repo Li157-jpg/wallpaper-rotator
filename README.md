@@ -1,4 +1,4 @@
-# 壁纸轮换器 V0.24
+# 壁纸轮换器 V0.25
 
 Wallpaper Rotator 是一款适用于 Windows 的本地壁纸轮换工具。你可以把喜欢的图片导入壁纸库，预览它们在屏幕上的实际效果，再手动设置或定时轮换。图片会等比例完整显示，空余区域可选择边缘渐变或模糊。无需联网或登录。
 
@@ -31,6 +31,8 @@ py -m pip install -r requirements.txt
 
 导入时会按屏幕分辨率预生成 A、B 两种 BMP，归组存入项目根目录的 `cache/`。右侧预览和「设为壁纸」共用成品。回收站按钮删除单个版本。取消收藏则删除库内副本和该图的成品。来源目录始终只读。
 
+「我的壁纸」与导入页均支持鼠标拖动框选。可在「我的壁纸」批量删除所选原图或成品。把图片拖入右侧预览下方的图标区域，可直接导入并生成成品。
+
 标题栏最小化按钮将窗口收进 Windows 任务栏。点击 × 的行为可在设置中选择，默认收进系统托盘，也可设为直接退出。设置和日志位于 %LOCALAPPDATA%\WallpaperRotator。
 
 ## 重新编译启动器
@@ -45,3 +47,4 @@ py -m pip install -r requirements.txt
 设置中的「在线壁纸」开关默认关闭。启用后可打开占位页，暂未接入站点。
 
 应用图标采用 [Lucide Images](https://lucide.dev/icons/images)。许可证见 [assets/lucide-LICENSE.txt](assets/lucide-LICENSE.txt)。
+删除及拖拽区同样使用 Lucide 图标。回收站图标的 Feather 许可见 [assets/feather-LICENSE.txt](assets/feather-LICENSE.txt)。

@@ -5,6 +5,7 @@ import os
 import random
 import re
 import shutil
+import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from hashlib import sha256
@@ -13,7 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.24"
+VERSION = "V0.25"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -150,7 +151,10 @@ def import_images(folder, selected):
 
 
 def install_bundled_sample():
-    existing = recorded_copy(load_json(LIBRARY / ".sources.json", {}), BUNDLED_SAMPLE)
+    records = load_json(LIBRARY / ".sources.json", {})
+    if records.get(source_key(BUNDLED_SAMPLE)) is False:
+        return None
+    existing = recorded_copy(records, BUNDLED_SAMPLE)
     if existing:
         return existing
     imported, skipped = import_images(BUNDLED_SAMPLE.parent, [BUNDLED_SAMPLE])
@@ -160,29 +164,63 @@ def install_bundled_sample():
 
 
 def remove_imported_image(source):
+    destination = recorded_copy(load_json(LIBRARY / ".sources.json", {}), source)
+    if destination is not None:
+        remove_library_image(destination)
+
+
+def stage_removal(source, destination):
+    for attempt in range(6):
+        try:
+            source.rename(destination)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) != 32 or attempt == 5:
+                raise
+            time.sleep(0.05)
+
+
+def remove_library_image(destination):
+    group = cache_group(destination)
     index = LIBRARY / ".sources.json"
     records = load_json(index, {})
-    destination = recorded_copy(records, source)
-    if destination is None:
-        return
-    group = cache_group(destination)
+    updated = {key: value for key, value in records.items() if value != destination.name}
+    builtin = source_key(BUNDLED_SAMPLE)
+    if records.get(builtin) == destination.name:
+        updated[builtin] = False
     CACHE.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".remove-", dir=LIBRARY) as staging, (
         TemporaryDirectory(prefix=".remove-", dir=CACHE)
     ) as cache_staging:
         staged = Path(staging) / destination.name
         staged_group = Path(cache_staging) / group.name
-        destination.rename(staged)
+        stage_removal(destination, staged)
         try:
             if group.exists():
-                group.rename(staged_group)
-            del records[source_key(source)]
-            save_json(index, records)
+                stage_removal(group, staged_group)
+            save_json(index, updated)
         except BaseException:
             staged.rename(destination)
             if staged_group.exists():
                 staged_group.rename(group)
             raise
+
+
+def remove_selection(originals, variants):
+    originals = set(originals)
+    removed, errors = 0, []
+    operations = [(path, None) for path in sorted(originals)]
+    operations.extend((path, mode) for path, mode in sorted(set(variants)) if path not in originals)
+    for path, mode in operations:
+        try:
+            if mode is None:
+                remove_library_image(path)
+            else:
+                delete_variant(path, mode)
+            removed += 1
+        except (OSError, ValueError) as error:
+            errors.append(f"{path.name}: {error}")
+    return removed, errors
 
 
 def change_imports(folder, selected, visible_paths, remove=False):
@@ -357,7 +395,7 @@ def delete_variant(source, display):
     with TemporaryDirectory(prefix=".remove-", dir=variant.parent) as staging:
         staged = Path(staging) / variant.name
         if variant.exists():
-            variant.rename(staged)
+            stage_removal(variant, staged)
         try:
             marker.touch(exist_ok=False)
         except OSError:

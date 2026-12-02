@@ -7,6 +7,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from instance import SingleInstance
 
@@ -16,21 +17,23 @@ if vendor.is_dir() and Path(sys.executable).resolve().parent != bundled_runtime.
     sys.path.insert(0, str(vendor))
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import (QAbstractListModel, QEasingCurve, QEvent, QModelIndex, QPointF,
-                            QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QEasingCurve, QEvent,
+                            QItemSelectionModel, QModelIndex, QPointF, QPropertyAnimation,
+                            QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
     QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionSpinBox,
-    QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+    QRubberBand, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )
 
-from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
+from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
                       PreviewChangedError, available_displays, change_imports, configure_dpi,
-                      delete_variant, install_bundled_sample, load_json,
-                      normalize_display, open_frame, prepare_bitmap, rotate_once, save_json,
+                      delete_variant, install_bundled_sample, load_json, marked_sources,
+                      normalize_display, open_frame, prepare_bitmap, remove_selection, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
 
 STYLESHEET = """
@@ -43,6 +46,8 @@ QMainWindow, #workspace { background: #f4f6fa; }
 QScrollArea#variantPicker { background: #ffffff; border: 1px solid #cbd7e6; border-radius: 10px; }
 QToolButton#variantChoice { background: #f4f6fa; border: 1px solid #d8e1ee; border-radius: 8px; padding: 3px; }
 QToolButton#variantChoice:hover, QToolButton#variantChoice:checked { background: #e7effd; border-color: #2764c5; }
+QToolButton#trashButton { background: #ffffff; border: 1px solid #d8e1ee; border-radius: 13px; }
+QToolButton#trashButton:hover { background: #fdeced; border-color: #e0a3a6; }
 #brand { font-size: 17px; font-weight: 700; }
 #title { font-size: 29px; font-weight: 700; }
 #section { font-size: 15px; font-weight: 600; }
@@ -110,7 +115,8 @@ def layout_for(widget, layout_type, margins=(0, 0, 0, 0), spacing=12):
     return layout
 
 
-APP_ICON = Path(__file__).resolve().parents[1] / "assets" / "wallpaper-rotator.ico"
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+APP_ICON = ASSETS / "wallpaper-rotator.ico"
 ONLINE_PAGE = 3
 
 
@@ -138,6 +144,97 @@ class SettingsSwitch(QCheckBox):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(QColor("#2764c5"), 1))
                 painter.drawRoundedRect(QRectF(0.5, 0.5, 53, 31), 15, 15)
+
+
+class DropPanel(QFrame):
+    images_dropped = Signal(object, object)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(96)
+        self.setMaximumHeight(170)
+        self.setAccessibleName("拖入图片以加入我的壁纸")
+        self.setToolTip("拖入图片以加入我的壁纸")
+        self.dragging = False
+        svg = (ASSETS / "lucide-sticky-note-plus.svg").read_bytes()
+        self.gray = QSvgRenderer(QByteArray(svg.replace(b"currentColor", b"#666666")), self)
+        self.black = QSvgRenderer(QByteArray(svg.replace(b"currentColor", b"#000000")), self)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        active = self.underMouse() or self.dragging
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor("#93acd3" if active else "#cbd7e6"), 1,
+                                Qt.PenStyle.DashLine))
+            painter.setBrush(QColor("#edf4fc" if active else "#ffffff"))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 13, 13)
+            painter.setOpacity(1.0 if active else 0.4)
+            bounds = QRectF((self.width() - 34) / 2, (self.height() - 34) / 2, 34, 34)
+            (self.black if active else self.gray).render(painter, bounds)
+
+    @staticmethod
+    def local_images(mime):
+        return [Path(url.toLocalFile()) for url in mime.urls()
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in FORMATS]
+
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if self.isEnabled() and (self.local_images(mime) or mime.hasImage()) and (
+                event.possibleActions() & Qt.DropAction.CopyAction):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.dragging = True
+            self.update()
+
+    def dragLeaveEvent(self, event):
+        self.dragging = False
+        self.update()
+
+    def dropEvent(self, event):
+        self.dragging = False
+        self.update()
+        mime = event.mimeData()
+        paths = self.local_images(mime)
+        data = mime.imageData() if not paths and mime.hasImage() else None
+        if isinstance(data, QPixmap):
+            data = data.toImage()
+        if paths or (isinstance(data, QImage) and not data.isNull()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.images_dropped.emit(paths, data)
+
+
+def import_drop(paths, image, visible_paths):
+    grouped = {}
+    for path in paths:
+        grouped.setdefault(path.parent, []).append(path)
+    changed, skipped, unprepared = 0, [], []
+    with TemporaryDirectory(prefix="Wallpaper-") as staging:
+        if image is not None and not grouped:
+            path = Path(staging) / f"{Path(staging).name}.png"
+            if not image.save(str(path), "PNG"):
+                raise OSError("无法读取拖入的图片")
+            grouped[path.parent] = [path]
+        for folder, selected in grouped.items():
+            count, errors, _, pending = change_imports(folder, selected, ())
+            changed += count
+            skipped.extend(errors)
+            unprepared.extend(pending)
+    return changed, skipped, marked_sources(visible_paths), unprepared
+
+
+def delete_library_selection(originals, variants, visible_paths):
+    removed, errors = remove_selection(originals, variants)
+    return removed, errors, marked_sources(visible_paths)
 
 
 def to_image(frame):
@@ -213,7 +310,7 @@ class SettingsDropdown(QWidget):
         self.choices.hide()
         layout.addWidget(self.choices)
         self.animation = QPropertyAnimation(self.choices, b"maximumHeight", self)
-        self.animation.setDuration(500)
+        self.animation.setDuration(300)
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.animation.finished.connect(self.finish_animation)
         self.trigger.toggled.connect(self.expand)
@@ -313,6 +410,10 @@ def star_rect(rect):
     return QRectF(rect.right() - 43, rect.top() + 14, 28, 28)
 
 
+def trash_rect(rect):
+    return QRectF(rect.left() + 15, rect.bottom() - 70, 28, 28)
+
+
 class CardDelegate(QStyledItemDelegate):
     def __init__(self, window, view):
         super().__init__(view)
@@ -325,7 +426,9 @@ class CardDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         path = index.data(GalleryModel.PathRole)
         active = index.data(GalleryModel.ActiveRole)
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected) or (
+            not self.view.stars and self.window.picker_open and path == self.window.picker_source
+        )
         rect = QRectF(option.rect.adjusted(4, 4, -4, -4))
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -346,7 +449,9 @@ class CardDelegate(QStyledItemDelegate):
 
         caption = rect.adjusted(9, rect.height() - 30, -9, -3)
         painter.setPen(QColor("#15253a"))
-        painter.drawText(caption, Qt.AlignmentFlag.AlignVCenter,
+        alignment = (Qt.AlignmentFlag.AlignVCenter if self.view.stars
+                     else Qt.AlignmentFlag.AlignCenter)
+        painter.drawText(caption, alignment,
                          option.fontMetrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle,
                                                        int(caption.width())))
         if self.view.stars:
@@ -359,7 +464,13 @@ class CardDelegate(QStyledItemDelegate):
             font.setPixelSize(18)
             painter.setFont(font)
             painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, "♥" if active else "♡")
-        elif active:
+        if not self.view.stars:
+            circle = trash_rect(option.rect)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(circle)
+            self.window.trash_icon.paint(painter, circle.adjusted(6, 6, -6, -6).toRect())
+        if active and not self.view.stars:
             pill = QRectF(cover.left() + 5, cover.top() + 5, 66, 23)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#174da4"))
@@ -371,34 +482,69 @@ class CardDelegate(QStyledItemDelegate):
 
 class GalleryView(QListView):
     star_clicked = Signal(object)
+    trash_clicked = Signal(object)
+    box_changed = Signal(QRect)
+    box_finished = Signal()
 
     def __init__(self, stars=False):
         super().__init__()
         self.stars = stars
+        self.press_origin = None
+        self.action_path = None
+        self.box = QRubberBand(QRubberBand.Shape.Rectangle, self.viewport())
+        self.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
+        self.setDragEnabled(False)
 
-    def star_index(self, event):
+    def action_index(self, event):
         index = self.indexAt(event.position().toPoint())
-        if (self.stars and event.button() == Qt.MouseButton.LeftButton and index.isValid()
-                and star_rect(self.visualRect(index)).contains(event.position())):
+        bounds = star_rect if self.stars else trash_rect
+        if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
+                and bounds(self.visualRect(index)).contains(event.position())):
             return index
         return QModelIndex()
 
     def mousePressEvent(self, event):
-        if self.star_index(event).isValid():
+        index = self.action_index(event)
+        if index.isValid():
+            self.action_path = index.data(GalleryModel.PathRole)
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.press_origin = event.position().toPoint()
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self.press_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            point = event.position().toPoint()
+            if self.box.isVisible() or (point - self.press_origin).manhattanLength() >= QApplication.startDragDistance():
+                rect = QRect(self.press_origin, point).normalized()
+                self.box.setGeometry(rect)
+                self.box.show()
+                self.setSelection(rect, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                self.box_changed.emit(rect)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event):
-        index = self.star_index(event)
-        if index.isValid():
-            self.star_clicked.emit(index.data(GalleryModel.PathRole))
+        self.press_origin = None
+        if self.box.isVisible():
+            self.box.hide()
+            self.box_finished.emit()
+            event.accept()
+            return
+        if self.action_path is not None:
+            index = self.action_index(event)
+            path = self.action_path
+            self.action_path = None
+            if index.isValid() and index.data(GalleryModel.PathRole) == path:
+                (self.star_clicked if self.stars else self.trash_clicked).emit(path)
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
-        if self.star_index(event).isValid():
+        if self.action_index(event).isValid():
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -409,6 +555,27 @@ class GalleryView(QListView):
         columns = max(1, width // 165) if self.stars else 3
         card_width = max(1, (width - 12) // columns)
         self.setGridSize(QSize(card_width, round(card_width * .61) + 38))
+
+
+class VariantCard(QToolButton):
+    def __init__(self, trash_icon, name):
+        super().__init__(objectName="variantChoice")
+        self.setCheckable(True)
+        self.trash = QToolButton(self, objectName="trashButton")
+        self.trash.setFixedSize(26, 26)
+        self.trash.setIcon(trash_icon)
+        self.trash.setIconSize(QSize(15, 15))
+        self.trash.setToolTip(f"删除 {name}")
+        self.trash.setAccessibleName(f"删除 {name}")
+
+    def position_trash(self):
+        icon = self.iconSize()
+        self.trash.move(max(5, (self.width() - icon.width()) // 2 + 5),
+                        max(5, icon.height() - self.trash.height() + 1))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.position_trash()
 
 
 class Window(QMainWindow):
@@ -429,6 +596,7 @@ class Window(QMainWindow):
         self.current = load_json(STATE, {}).get("current")
         self.selected = None
         self.selected_display = None
+        self.selected_variants = set()
         self.deleting = False
         self.picker_source = None
         self.picker_token = 0
@@ -453,6 +621,7 @@ class Window(QMainWindow):
         self.completed.connect(self.on_completed, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle(f"壁纸轮换器 {VERSION}")
         self.setWindowIcon(QIcon(str(APP_ICON)))
+        self.trash_icon = QIcon(str(ASSETS / "lucide-trash.svg"))
         self.resize(1120, 750)
         self.setMinimumSize(760, 535)
         self.build()
@@ -494,21 +663,18 @@ class Window(QMainWindow):
         self.next_button = button("下一张", self.change, accent=True)
         tools.addWidget(self.play_button)
         tools.addWidget(self.next_button)
-        more = QPushButton("⋯")
-        more.setAccessibleName("更多操作")
-        menu = QMenu(more)
-        menu.addAction("退出", self.request_exit)
-        more.setMenu(menu)
-        tools.addWidget(more)
         shell.addWidget(header)
 
         body = QWidget(objectName="workspace")
         row = layout_for(body, QHBoxLayout, spacing=0)
         self.sidebar = QFrame(objectName="sidebar")
+        self.sidebar_animation = QVariantAnimation(self, duration=300)
+        self.sidebar_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.sidebar_animation.valueChanged.connect(self.sidebar.setFixedWidth)
         nav_layout = layout_for(self.sidebar, QVBoxLayout, (10, 20, 10, 10), 8)
         self.nav = []
         for index, (mark, name) in enumerate(
-            (("▦", "壁纸库"), ("↓", "导入"), ("⚙", "设置"), ("◎", "在线壁纸"))
+            (("▦", "我的壁纸"), ("↓", "导入"), ("⚙", "设置"), ("◎", "在线壁纸"))
         ):
             if index == 2:
                 nav_layout.addStretch()
@@ -542,10 +708,13 @@ class Window(QMainWindow):
         page = QWidget()
         outer = layout_for(page, QVBoxLayout, (23, 20, 23, 19), 12)
         heading = QHBoxLayout()
-        heading.addWidget(label("壁纸库", "title"))
+        heading.addWidget(label("我的壁纸", "title"))
         self.count = label("", "muted")
         heading.addWidget(self.count)
         heading.addStretch()
+        self.delete_button = button("删除", self.delete_selected)
+        self.delete_button.setEnabled(False)
+        heading.addWidget(self.delete_button)
         heading.addWidget(button("刷新", self.refresh_library))
         heading.addWidget(button("导入图片", lambda: self.show_page(1), accent=True))
         outer.addLayout(heading)
@@ -556,6 +725,9 @@ class Window(QMainWindow):
         self.gallery = self.make_gallery(self.model)
         self.gallery.clicked.connect(self.open_picker)
         self.gallery.activated.connect(self.open_picker)
+        self.gallery.trash_clicked.connect(lambda path: self.submit_delete([path], []))
+        self.gallery.selectionModel().selectionChanged.connect(self.update_delete_button)
+        self.gallery.box_changed.connect(self.select_pickers_in_box)
         self.gallery.verticalScrollBar().valueChanged.connect(self.position_picker)
         self.empty = label("壁纸库为空。点击「导入图片」选择要加入的图片。", "muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -565,8 +737,11 @@ class Window(QMainWindow):
         self.gallery_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.library_content.addWidget(self.gallery_stack, 2)
 
+        right = QWidget()
+        right.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        right_layout = layout_for(right, QVBoxLayout, spacing=12)
         self.panel = QFrame(objectName="panel")
-        self.panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         detail = layout_for(self.panel, QVBoxLayout, (14, 14, 14, 14), 10)
         self.detail_title = label("当前壁纸", "section")
         detail.addWidget(self.detail_title)
@@ -584,8 +759,12 @@ class Window(QMainWindow):
         self.apply_button = button("设为壁纸", self.apply_selection, accent=True)
         detail.addWidget(self.apply_button)
         detail.addWidget(button("查看当前壁纸", self.show_current))
-        detail.addStretch()
-        self.library_content.addWidget(self.panel, 1)
+        right_layout.addWidget(self.panel)
+        self.drop_panel = DropPanel()
+        self.drop_panel.images_dropped.connect(self.drop_import)
+        right_layout.addWidget(self.drop_panel, 1)
+        right_layout.addStretch()
+        self.library_content.addWidget(right, 1)
         outer.addLayout(self.library_content, 1)
         self.picker = QScrollArea(self.centralWidget())
         self.picker.setObjectName("variantPicker")
@@ -785,9 +964,16 @@ class Window(QMainWindow):
         self.set_option("online_enabled", enabled)
         self.sync_online_page()
 
-    def update_sidebar(self):
+    def update_sidebar(self, animated=False):
         collapsed = self.settings["collapsed"]
-        self.sidebar.setFixedWidth(62 if collapsed else 158)
+        width = 62 if collapsed else 158
+        self.sidebar_animation.stop()
+        if animated:
+            self.sidebar_animation.setStartValue(self.sidebar.width())
+            self.sidebar_animation.setEndValue(width)
+            self.sidebar_animation.start()
+        else:
+            self.sidebar.setFixedWidth(width)
         for item, mark, name in self.nav:
             item.setProperty("compact", collapsed)
             item.setText(mark if collapsed else f"{mark}   {name}")
@@ -796,7 +982,7 @@ class Window(QMainWindow):
 
     def toggle_sidebar(self):
         self.set_option("collapsed", not self.settings["collapsed"])
-        self.update_sidebar()
+        self.update_sidebar(animated=True)
 
     def report(self, message):
         self.notice.setText(message.splitlines()[0])
@@ -854,11 +1040,23 @@ class Window(QMainWindow):
         if self.importing or self.source_loading or self.closing or not paths:
             return
         self.importing = True
+        self.drop_panel.setEnabled(False)
         self.import_folder_button.setEnabled(False)
         self.update_import_button()
         self.report("正在移出壁纸库…" if remove else "正在导入并生成壁纸成品…")
         self.submit(self.rotation_worker, "import", remove, change_imports,
                     self.settings["import_folder"], paths, self.source_model.paths, remove)
+
+    def drop_import(self, paths, image):
+        if self.importing or self.closing or self.deleting:
+            return
+        self.importing = True
+        self.drop_panel.setEnabled(False)
+        self.import_folder_button.setEnabled(False)
+        self.update_import_button()
+        self.report("正在导入并生成壁纸成品…")
+        self.submit(self.rotation_worker, "import", False, import_drop,
+                    paths, image, self.source_model.paths)
 
     def show_source_preview(self, index):
         if not index.isValid() or self.closing:
@@ -873,6 +1071,7 @@ class Window(QMainWindow):
 
     def refresh_library(self):
         self.close_picker()
+        self.selected_variants.clear()
         try:
             paths = scan_library()
         except OSError as error:
@@ -883,6 +1082,7 @@ class Window(QMainWindow):
         self.gallery_stack.setCurrentIndex(0 if paths else 1)
         self.count.setText(f"{len(paths)} 张")
         self.show_current()
+        self.update_delete_button()
         if not self.pending and (self.deadline is None or not paths):
             self.reset_deadline()
 
@@ -919,6 +1119,9 @@ class Window(QMainWindow):
         if not index.isValid() or self.closing:
             return
         source = index.data(GalleryModel.PathRole)
+        if not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.selected_variants.clear()
+            self.update_delete_button()
         if self.picker_open and self.picker_source == source:
             self.close_picker()
             return
@@ -960,7 +1163,9 @@ class Window(QMainWindow):
         if not choices:
             layout.addWidget(label(message, "muted"))
         for display, name, image in choices:
-            choice = QToolButton(objectName="variantChoice")
+            choice = VariantCard(self.trash_icon, name)
+            choice.setProperty("wallpaperDisplay", display)
+            choice.setChecked((self.picker_source, display) in self.selected_variants)
             choice.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             choice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             width = max(35, self.picker.width() - 34)
@@ -969,20 +1174,23 @@ class Window(QMainWindow):
             choice.setText(f"{VARIANTS[display]} · {display.split(' + ')[-1]}")
             choice.setToolTip(name)
             source = self.picker_source
-            choice.clicked.connect(lambda checked=False, value=display, caption=name:
-                                   self.select_variant(value, caption))
+            choice.clicked.connect(lambda checked, value=display, caption=name:
+                                   self.select_variant(value, caption, checked))
             layout.addWidget(choice)
-            trash = QToolButton()
-            trash.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
-            trash.setToolTip(f"删除 {name}")
-            trash.setAccessibleName(f"删除 {name}")
-            trash.clicked.connect(lambda checked=False, path=source, value=display:
-                                  self.remove_variant(path, value))
-            layout.addWidget(trash, alignment=Qt.AlignmentFlag.AlignLeft)
+            choice.trash.clicked.connect(lambda checked=False, path=source, value=display:
+                                         self.remove_variant(path, value))
         self.picker.setWidget(content)
         self.position_picker()
 
-    def select_variant(self, display, name):
+    def select_variant(self, display, name, checked=True):
+        if not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.gallery.clearSelection()
+        selection = (self.picker_source, display)
+        if checked:
+            self.selected_variants.add(selection)
+        else:
+            self.selected_variants.discard(selection)
+        self.update_delete_button()
         self.selected = self.picker_source
         self.selected_display = display
         self.detail_title.setText("壁纸效果预览")
@@ -996,9 +1204,47 @@ class Window(QMainWindow):
         if self.deleting or self.closing:
             return
         self.deleting = True
+        self.update_delete_button()
         self.apply_button.setEnabled(False)
         self.submit(self.rotation_worker, "variant_delete", (source, display),
                     delete_variant, source, display)
+
+    def update_delete_button(self, *_):
+        self.delete_button.setEnabled(
+            not self.deleting and not self.importing
+            and (bool(self.gallery.selectedIndexes()) or bool(self.selected_variants))
+        )
+
+    def select_pickers_in_box(self, rect):
+        if self.picker_open:
+            corner = self.gallery.viewport().mapToGlobal(rect.topLeft())
+            bounds = QRect(corner, rect.size()).normalized()
+            visible = QRect(self.picker.viewport().mapToGlobal(self.picker.viewport().rect().topLeft()),
+                            self.picker.viewport().size())
+            modes = set()
+            for card in self.picker.widget().findChildren(VariantCard):
+                target = QRect(card.mapToGlobal(card.rect().topLeft()), card.size()).intersected(visible)
+                selected = bounds.intersects(target)
+                card.setChecked(selected)
+                if selected:
+                    modes.add((self.picker_source, card.property("wallpaperDisplay")))
+            self.selected_variants = modes
+        else:
+            self.selected_variants.clear()
+        self.update_delete_button()
+
+    def delete_selected(self):
+        originals = [index.data(GalleryModel.PathRole) for index in self.gallery.selectedIndexes()]
+        self.submit_delete(originals, list(self.selected_variants))
+
+    def submit_delete(self, originals, variants):
+        if self.deleting or self.closing or self.importing or not (originals or variants):
+            return
+        self.deleting = True
+        self.update_delete_button()
+        self.apply_button.setEnabled(False)
+        self.submit(self.rotation_worker, "bulk_delete", None, delete_library_selection,
+                    originals, variants, self.source_model.paths)
 
     def position_picker(self, *_):
         if not self.picker_source:
@@ -1011,9 +1257,10 @@ class Window(QMainWindow):
         width = max(1, rect.width() - 8)
         icon_width = max(35, width - 34)
         icon_size = QSize(icon_width, max(28, min(120, icon_width * 9 // 16)))
-        for choice in self.picker.widget().findChildren(QToolButton, "variantChoice"):
+        for choice in self.picker.widget().findChildren(VariantCard):
             if choice.iconSize() != icon_size:
                 choice.setIconSize(icon_size)
+                choice.position_trash()
         height = min(self.picker.widget().sizeHint().height() + 4,
                      max(0, self.centralWidget().height() - anchor.y() - 4))
         self.picker.setGeometry(anchor.x() + 4, anchor.y() + 1,
@@ -1041,14 +1288,15 @@ class Window(QMainWindow):
             self.gallery.setViewportMargins(0, 0, 0, 0)
 
     def eventFilter(self, watched, event):
-        if (getattr(self, "picker_open", False) and event.type() == QEvent.Type.MouseButtonPress
-                and isinstance(watched, QWidget)):
+        if not getattr(self, "picker_open", False) or not isinstance(watched, QWidget):
+            return super().eventFilter(watched, event)
+        if watched is self.gallery.viewport() and event.type() == QEvent.Type.MouseButtonRelease:
+            if not self.gallery.box.isVisible() and not self.gallery.indexAt(event.position().toPoint()).isValid():
+                self.close_picker()
+        elif event.type() == QEvent.Type.MouseButtonPress and watched is not self.gallery.viewport():
             inside = any(watched is area or area.isAncestorOf(watched)
                          for area in (self.picker, self.panel))
-            same_card = (watched is self.gallery.viewport() and
-                         self.gallery.indexAt(event.position().toPoint()).data(GalleryModel.PathRole)
-                         == self.picker_source)
-            if not inside and not same_card:
+            if not inside:
                 self.close_picker()
         return super().eventFilter(watched, event)
 
@@ -1088,7 +1336,8 @@ class Window(QMainWindow):
         if path in self.cache:
             self.cache.move_to_end(path)
             return self.cache[path]
-        if path not in self.inflight and self.isVisible() and not self.isMinimized():
+        if (not self.deleting and path not in self.inflight
+                and self.isVisible() and not self.isMinimized()):
             if len(self.inflight) < 16:
                 self.inflight.add(path)
                 self.submit(self.image_worker, "thumbnail", path, make_thumbnail, path)
@@ -1099,6 +1348,23 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "bulk_delete":
+            self.deleting = False
+            try:
+                removed, errors, self.starred_sources = future.result()
+                self.refresh_library()
+                self.source_gallery.viewport().update()
+                self.update_import_button()
+                message = f"已删除 {removed} 项"
+                if errors:
+                    message += f"，{len(errors)} 项失败\n" + "\n".join(errors)
+                self.report(message)
+            except Exception as error:
+                self.report(str(error))
+            self.update_delete_button()
+            if self.closing and not self.pending and not self.importing:
+                self.finish_exit()
+            return
         if kind == "picker":
             if key == self.picker_token and self.picker_open:
                 try:
@@ -1111,6 +1377,7 @@ class Window(QMainWindow):
             self.deleting = False
             try:
                 future.result()
+                self.selected_variants.discard(key)
                 if (self.selected, self.selected_display) == key:
                     self.show_current()
                 if self.picker_open and self.picker_source == key[0]:
@@ -1119,6 +1386,7 @@ class Window(QMainWindow):
             except Exception as error:
                 self.report(str(error))
             self.apply_button.setEnabled(self.preview_bitmap is not None and not self.pending)
+            self.update_delete_button()
             if self.closing and not self.pending and not self.importing:
                 self.finish_exit()
             return
@@ -1146,6 +1414,7 @@ class Window(QMainWindow):
             return
         if kind == "import":
             self.importing = False
+            self.drop_panel.setEnabled(True)
             self.import_folder_button.setEnabled(True)
             try:
                 changed, skipped, self.starred_sources, unprepared = future.result()
@@ -1162,6 +1431,7 @@ class Window(QMainWindow):
             except Exception as error:
                 self.report(f"更新壁纸库失败：{error}")
             self.update_import_button()
+            self.update_delete_button()
             if self.closing and not self.pending and not self.deleting:
                 self.finish_exit()
             return
