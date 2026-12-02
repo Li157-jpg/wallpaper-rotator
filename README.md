@@ -1,4 +1,4 @@
-# 壁纸轮换器 V0.21
+# 壁纸轮换器 V0.22
 
 Wallpaper Rotator 是一款适用于 Windows 的本地壁纸轮换工具。你可以把喜欢的图片导入壁纸库，预览它们在屏幕上的实际效果，再手动设置或定时轮换。图片会等比例完整显示，空余区域可选择留白、边缘渐变或模糊。无需联网或登录。
 
@@ -31,5 +31,9 @@ py -m pip install -r requirements.txt
 在项目目录运行：
 
 ```powershell
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /out:WallpaperRotator.exe Launcher.cs
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /win32icon:assets\wallpaper-rotator.ico /out:WallpaperRotator.exe Launcher.cs
 ```
+
+设置中的「在线壁纸」开关默认关闭。启用后可打开占位页，暂未接入站点。
+
+应用图标采用 [Lucide Images](https://lucide.dev/icons/images)。许可证见 [assets/lucide-LICENSE.txt](assets/lucide-LICENSE.txt)。

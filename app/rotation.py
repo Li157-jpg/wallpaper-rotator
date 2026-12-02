@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.21"
+VERSION = "V0.22"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -26,7 +26,7 @@ FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
 DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变", "完整显示 + 边缘模糊")
 DEFAULTS = dict(import_folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
-                running=False, collapsed=False)
+                running=False, collapsed=False, online_enabled=False)
 MAX_PIXELS = 50_000_000
 IMAGE_ERRORS = (UnidentifiedImageError, Image.DecompressionBombError, OSError,
                 ValueError, SyntaxError, EOFError)

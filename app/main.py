@@ -1,4 +1,5 @@
 """Desktop interface for the local wallpaper rotator."""
+import ctypes
 import logging
 import sys
 import time
@@ -19,7 +20,7 @@ from PySide6.QtCore import (QAbstractListModel, QEasingCurve, QEvent, QModelInde
 from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
+    QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
     QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionSpinBox,
     QSystemTrayIcon, QVBoxLayout, QWidget,
@@ -104,25 +105,34 @@ def layout_for(widget, layout_type, margins=(0, 0, 0, 0), spacing=12):
     return layout
 
 
-def app_icon():
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    with QPainter(pixmap) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#1d5dc2"))
-        painter.drawRoundedRect(1, 1, 62, 62, 14, 14)
-        painter.setBrush(QColor("#dbe9ff"))
-        painter.drawEllipse(42, 12, 9, 9)
-        mountain = QPainterPath()
-        mountain.moveTo(9, 51)
-        mountain.lineTo(26, 25)
-        mountain.lineTo(39, 41)
-        mountain.lineTo(46, 33)
-        mountain.lineTo(56, 51)
-        mountain.closeSubpath()
-        painter.drawPath(mountain)
-    return QIcon(pixmap)
+APP_ICON = Path(__file__).resolve().parents[1] / "assets" / "wallpaper-rotator.ico"
+ONLINE_PAGE = 3
+
+
+class SettingsSwitch(QCheckBox):
+    def __init__(self, accessible_name):
+        super().__init__()
+        self.setFixedSize(54, 32)
+        self.setAccessibleName(accessible_name)
+
+    def hitButton(self, position):
+        return self.rect().contains(position)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#34C759" if self.isChecked() else "#D1D1D6"))
+            painter.drawRoundedRect(QRectF(2, 2, 50, 28), 14, 14)
+            x = 27 if self.isChecked() else 5
+            painter.setBrush(QColor(0, 0, 0, 30))
+            painter.drawEllipse(QRectF(x, 6, 22, 22))
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(QRectF(x, 5, 22, 22))
+            if self.hasFocus():
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#2764c5"), 1))
+                painter.drawRoundedRect(QRectF(0.5, 0.5, 53, 31), 15, 15)
 
 
 def to_image(frame):
@@ -414,7 +424,7 @@ class Window(QMainWindow):
         self.image_worker = ThreadPoolExecutor(max_workers=2)
         self.completed.connect(self.on_completed, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle(f"壁纸轮换器 {VERSION}")
-        self.setWindowIcon(app_icon())
+        self.setWindowIcon(QIcon(str(APP_ICON)))
         self.resize(1120, 750)
         self.setMinimumSize(760, 535)
         self.build()
@@ -468,7 +478,9 @@ class Window(QMainWindow):
         self.sidebar = QFrame(objectName="sidebar")
         nav_layout = layout_for(self.sidebar, QVBoxLayout, (10, 20, 10, 10), 8)
         self.nav = []
-        for index, (mark, name) in enumerate((("▦", "壁纸库"), ("↓", "导入"), ("⚙", "设置"))):
+        for index, (mark, name) in enumerate(
+            (("▦", "壁纸库"), ("↓", "导入"), ("⚙", "设置"), ("◎", "在线壁纸"))
+        ):
             if index == 2:
                 nav_layout.addStretch()
             item = button(name, lambda checked=False, page=index: self.show_page(page))
@@ -477,12 +489,17 @@ class Window(QMainWindow):
             item.setAccessibleName(name)
             item.setToolTip(name)
             self.nav.append((item, mark, name))
-            nav_layout.addWidget(item)
+            if index == ONLINE_PAGE:
+                nav_layout.insertWidget(2, item)
+                item.hide()
+            else:
+                nav_layout.addWidget(item)
         row.addWidget(self.sidebar)
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_library())
         self.pages.addWidget(self.build_import())
         self.pages.addWidget(self.build_settings())
+        self.sync_online_page()
         row.addWidget(self.pages, 1)
         shell.addWidget(body, 1)
         self.notice = label("", "muted")
@@ -638,6 +655,14 @@ class Window(QMainWindow):
         hint = label("壁纸等比例居中并保留整张图。剩余区域可留白、用边缘渐变或模糊填充。", "muted")
         hint.setWordWrap(True)
         fields.addWidget(hint)
+        online_row = QHBoxLayout()
+        online_row.addWidget(label("在线壁纸", "section"))
+        online_row.addStretch()
+        self.online_switch = SettingsSwitch("启用在线壁纸")
+        self.online_switch.setChecked(bool(self.settings["online_enabled"]))
+        self.online_switch.toggled.connect(self.set_online_enabled)
+        online_row.addWidget(self.online_switch)
+        fields.addLayout(online_row)
         form_layout.addWidget(panel)
         form_layout.addStretch()
         scroll.setWidget(form)
@@ -709,6 +734,24 @@ class Window(QMainWindow):
         self.pages.setCurrentIndex(page)
         for index, (item, _, _) in enumerate(self.nav):
             item.setChecked(index == page)
+
+    def sync_online_page(self):
+        enabled = self.settings["online_enabled"]
+        if enabled and self.pages.count() == ONLINE_PAGE:
+            from online_wallpapers import build_page
+
+            self.pages.addWidget(build_page())
+        if not enabled and self.pages.count() > ONLINE_PAGE:
+            if self.pages.currentIndex() == ONLINE_PAGE:
+                self.show_page(0)
+            page = self.pages.widget(ONLINE_PAGE)
+            self.pages.removeWidget(page)
+            page.deleteLater()
+        self.nav[ONLINE_PAGE][0].setVisible(enabled)
+
+    def set_online_enabled(self, enabled):
+        self.set_option("online_enabled", enabled)
+        self.sync_online_page()
 
     def update_sidebar(self):
         collapsed = self.settings["collapsed"]
@@ -1058,7 +1101,11 @@ def run_window(instance):
         RotatingFileHandler(DATA / "app.log", maxBytes=512_000, backupCount=1, encoding="utf-8")
     ])
     configure_dpi()
+    set_app_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+    set_app_id.argtypes = [ctypes.c_wchar_p]
+    set_app_id("WallpaperRotator.Desktop")
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(APP_ICON)))
     app.setApplicationName("WallpaperRotator")
     app.setApplicationVersion(VERSION)
     app.setQuitOnLastWindowClosed(False)
