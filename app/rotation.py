@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.26"
+VERSION = "V0.27"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -97,6 +97,15 @@ def recorded_copy(records, source):
 def marked_sources(paths):
     records = load_json(LIBRARY / ".sources.json", {})
     return {path for path in paths if recorded_copy(records, path) is not None}
+
+
+def library_origin(path):
+    records = load_json(LIBRARY / ".sources.json", {})
+    for key, name in records.items():
+        source = Path(key)
+        if name == path.name and source.is_absolute() and source.parent.is_dir():
+            return source
+    return None
 
 
 def scan_import_folder(folder):

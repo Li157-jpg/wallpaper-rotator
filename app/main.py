@@ -32,10 +32,11 @@ from PySide6.QtWidgets import (
 
 from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
                       PreviewChangedError, cached_bitmap, change_imports, configure_dpi,
-                      delete_variant, install_bundled_sample, load_json, marked_sources,
+                      delete_variant, install_bundled_sample, library_origin, load_json, marked_sources,
                       normalize_display, open_frame, prepare_bitmap, regenerate_variant,
                       remove_selection, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
+from workbench import Workbench, export_crop, load_crop_source
 
 STYLESHEET = """
 QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
@@ -59,6 +60,7 @@ QToolButton#trashButton:hover { background: #fdeced; border-color: #e0a3a6; }
 QPushButton { padding: 8px 13px; background: #ffffff; border: 1px solid #d8e1ee;
               border-radius: 8px; min-height: 17px; }
 QPushButton:hover { background: #edf4fc; border-color: #bdd1ea; }
+QPushButton#cropRatio:checked { background: #e7effd; border-color: #2764c5; color: #174da4; }
 QPushButton#bulkDelete { background: #f05b5b; border-color: #d84b4b; color: #000000; font-weight: 700; }
 QPushButton#bulkDelete:hover { background: #ff7575; }
 QPushButton#bulkDelete:disabled { background: #f4b7b7; border-color: #e6a3a3; }
@@ -122,7 +124,8 @@ def layout_for(widget, layout_type, margins=(0, 0, 0, 0), spacing=12):
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 APP_ICON = ASSETS / "wallpaper-rotator.ico"
-ONLINE_PAGE = 3
+WORKBENCH_PAGE = 3
+ONLINE_PAGE = 4
 
 
 class SettingsSwitch(QCheckBox):
@@ -609,6 +612,9 @@ class Window(QMainWindow):
         self.selected_variants = set()
         self.deleting = False
         self.generating_variant = None
+        self.workbench_token = 0
+        self.workbench_saving = False
+        self.workbench_target = None
         self.bundled_sample = None
         self.picker_source = None
         self.picker_token = 0
@@ -686,7 +692,7 @@ class Window(QMainWindow):
         nav_layout = layout_for(self.sidebar, QVBoxLayout, (10, 20, 10, 10), 8)
         self.nav = []
         for index, (mark, name) in enumerate(
-            (("▦", "我的壁纸"), ("↓", "导入"), ("⚙", "设置"), ("◎", "在线壁纸"))
+            (("▦", "我的壁纸"), ("↓", "导入"), ("⚙", "设置"), ("▣", "工作台"), ("◎", "在线壁纸"))
         ):
             if index == 2:
                 nav_layout.addStretch()
@@ -696,8 +702,10 @@ class Window(QMainWindow):
             item.setAccessibleName(name)
             item.setToolTip(name)
             self.nav.append((item, mark, name))
-            if index == ONLINE_PAGE:
-                nav_layout.insertWidget(2, item)
+            if index == WORKBENCH_PAGE:
+                nav_layout.insertWidget(1, item)
+            elif index == ONLINE_PAGE:
+                nav_layout.insertWidget(3, item)
                 item.hide()
             else:
                 nav_layout.addWidget(item)
@@ -706,6 +714,9 @@ class Window(QMainWindow):
         self.pages.addWidget(self.build_library())
         self.pages.addWidget(self.build_import())
         self.pages.addWidget(self.build_settings())
+        self.workbench = Workbench(screen_size)
+        self.workbench.finish_requested.connect(self.finish_workbench)
+        self.pages.addWidget(self.workbench)
         self.sync_online_page()
         row.addWidget(self.pages, 1)
         shell.addWidget(body, 1)
@@ -772,6 +783,9 @@ class Window(QMainWindow):
         self.apply_button = button("设为壁纸", self.apply_selection, accent=True)
         detail.addWidget(self.apply_button)
         detail.addWidget(button("查看当前壁纸", self.show_current))
+        self.workbench_button = button("加入到工作台", self.add_to_workbench)
+        self.workbench_button.setEnabled(False)
+        detail.addWidget(self.workbench_button)
         right_layout.addWidget(self.panel)
         self.drop_panel = DropPanel()
         self.drop_panel.images_dropped.connect(self.drop_import)
@@ -946,6 +960,8 @@ class Window(QMainWindow):
             self.finish_exit()
 
     def finish_exit(self):
+        if self.workbench_saving:
+            return
         self.clock.stop()
         self.tray.hide()
         self.rotation_worker.shutdown(wait=False, cancel_futures=True)
@@ -1110,6 +1126,8 @@ class Window(QMainWindow):
         self.preview_request = None
         self.preview_bitmap = None
         path = self.current_path()
+        self.workbench_target = path
+        self.workbench_button.setEnabled(path in self.model.rows)
         self.detail_title.setText("当前壁纸")
         self.filename.setText(path.name if path else "")
         self.current_label.setText("已应用到桌面" if path else "选择一张图片进行预览。")
@@ -1132,6 +1150,8 @@ class Window(QMainWindow):
         if not index.isValid() or self.closing:
             return
         source = index.data(GalleryModel.PathRole)
+        self.workbench_target = source
+        self.workbench_button.setEnabled(True)
         if not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier:
             self.selected_variants.clear()
             self.update_delete_button()
@@ -1222,6 +1242,35 @@ class Window(QMainWindow):
                                    self.current["display"] == display
                                    else "预览不会更改桌面壁纸。")
         self.request_selected_preview()
+
+    def add_to_workbench(self):
+        source = self.workbench_target
+        if source not in self.model.rows or self.workbench_saving:
+            return
+        self.workbench_token += 1
+        self.workbench.start_loading(source, library_origin(source))
+        self.show_page(WORKBENCH_PAGE)
+        self.submit(self.image_worker, "workbench_load", self.workbench_token,
+                    load_crop_source, source)
+
+    def finish_workbench(self):
+        source = self.workbench.source
+        if source is None or self.workbench_saving or not source.is_file():
+            return
+        origin = self.workbench.origin
+        if origin and origin.parent.is_dir():
+            directory = origin.parent
+        else:
+            folder = QFileDialog.getExistingDirectory(self, "选择裁剪结果保存目录")
+            if not folder:
+                return
+            directory = Path(folder)
+        self.workbench_saving = True
+        self.workbench.set_controls(False)
+        self.workbench.message.setText("正在保存…")
+        self.submit(self.rotation_worker, "workbench_export", self.workbench_token,
+                    export_crop, source, self.workbench.canvas.box,
+                    origin.name if origin else source.name, directory)
 
     def remove_variant(self, source, display):
         if self.deleting or self.closing:
@@ -1391,6 +1440,34 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "workbench_load":
+            if key == self.workbench_token:
+                try:
+                    self.workbench.load_preview(*future.result())
+                except Exception as error:
+                    self.workbench.message.setText(str(error))
+            return
+        if kind == "workbench_export":
+            self.workbench_saving = False
+            self.workbench.set_controls(True)
+            try:
+                output = future.result()
+                self.workbench.message.setText(f"已保存 {output.name}")
+                self.set_option("import_folder", str(output.parent))
+                self.import_folder_label.setText(str(output.parent))
+                if not self.closing:
+                    self.load_sources()
+            except PermissionError:
+                self.workbench.origin = None
+                if not self.closing:
+                    QMessageBox.warning(self, "工作台", "来源目录不可写。再点「完成」可选择其他目录。")
+            except Exception as error:
+                self.workbench.message.setText(str(error))
+                if not self.closing:
+                    QMessageBox.warning(self, "工作台", str(error))
+            if self.closing and not self.pending and not self.importing and not self.deleting:
+                self.finish_exit()
+            return
         if kind == "variant_generate":
             self.generating_variant = None
             try:
