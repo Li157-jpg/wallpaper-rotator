@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.23"
+VERSION = "V0.24"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
@@ -24,9 +24,10 @@ BUNDLED_SAMPLE = CACHE.parent / "assets" / "sample.jpg"
 CACHE_FORMAT_VERSION = 3
 FORMATS = {".jpeg", ".jpg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".avif"}
 MODES = ("顺序", "随机", "随机不重复")
-DISPLAYS = ("完整显示 + 留白", "完整显示 + 边缘渐变", "完整显示 + 边缘模糊")
+DISPLAYS = ("完整显示 + 边缘渐变", "完整显示 + 边缘模糊")
+VARIANTS = dict(zip(DISPLAYS, ("A", "B")))
 DEFAULTS = dict(import_folder="", mode=MODES[0], display=DISPLAYS[0], minutes=15,
-                running=False, collapsed=False, online_enabled=False)
+                running=False, collapsed=False, online_enabled=False, close_to_tray=True)
 MAX_PIXELS = 50_000_000
 IMAGE_ERRORS = (UnidentifiedImageError, Image.DecompressionBombError, OSError,
                 ValueError, SyntaxError, EOFError)
@@ -164,18 +165,27 @@ def remove_imported_image(source):
     destination = recorded_copy(records, source)
     if destination is None:
         return
-    with TemporaryDirectory(prefix=".remove-", dir=LIBRARY) as staging:
+    group = cache_group(destination)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".remove-", dir=LIBRARY) as staging, (
+        TemporaryDirectory(prefix=".remove-", dir=CACHE)
+    ) as cache_staging:
         staged = Path(staging) / destination.name
+        staged_group = Path(cache_staging) / group.name
         destination.rename(staged)
         try:
+            if group.exists():
+                group.rename(staged_group)
             del records[source_key(source)]
             save_json(index, records)
         except BaseException:
             staged.rename(destination)
+            if staged_group.exists():
+                staged_group.rename(group)
             raise
 
 
-def change_imports(folder, selected, visible_paths, display, remove=False):
+def change_imports(folder, selected, visible_paths, remove=False):
     unprepared = []
     if remove:
         remove_imported_image(selected[0])
@@ -186,10 +196,11 @@ def change_imports(folder, selected, visible_paths, display, remove=False):
         if imported:
             size = screen_size()
             for path in imported:
-                try:
-                    prepare_bitmap(path, display, size)
-                except (OSError, ValueError) as error:
-                    unprepared.append(f"{path.name}: {error}")
+                for display in available_displays(path):
+                    try:
+                        prepare_bitmap(path, display, size)
+                    except (OSError, ValueError) as error:
+                        unprepared.append(f"{path.name}-{VARIANTS[display]}: {error}")
     return changed, skipped, marked_sources(visible_paths), unprepared
 
 
@@ -305,14 +316,54 @@ def render(frame, display, size):
                           max(1, round(frame.height * scale))),
                          Image.Resampling.LANCZOS)
     position = ((size[0] - frame.width) // 2, (size[1] - frame.height) // 2)
-    if display == DISPLAYS[1]:
+    if display == DISPLAYS[0]:
         base = edge_background(frame, size, position)
-    elif display == DISPLAYS[2]:
-        base = blurred_edges(frame, size, position)
     else:
-        base = Image.new("RGBA", size, "white")
+        base = blurred_edges(frame, size, position)
     base.alpha_composite(frame, position)
     return base.convert("RGB")
+
+
+def cache_group(source):
+    if source.is_symlink() or source.resolve().parent != LIBRARY.resolve():
+        raise ValueError("所选文件不在壁纸库中")
+    digest = sha256(os.path.normcase(str(source.resolve())).encode("utf-8")).hexdigest()
+    group = CACHE / digest
+    if group.resolve().parent != CACHE.resolve() or group.is_symlink():
+        raise ValueError("成品目录无效")
+    return group
+
+
+def variant_path(source, display):
+    group = cache_group(source)
+    variant = group / VARIANTS[display]
+    if variant.resolve().parent != group.resolve() or variant.is_symlink():
+        raise ValueError("成品目录无效")
+    return variant
+
+
+def available_displays(source):
+    group = cache_group(source)
+    return [display for display, suffix in VARIANTS.items()
+            if not (group / f".removed-{suffix}").is_file()]
+
+
+def delete_variant(source, display):
+    variant = variant_path(source, display)
+    variant.parent.mkdir(parents=True, exist_ok=True)
+    marker = variant.parent / f".removed-{VARIANTS[display]}"
+    if marker.is_file():
+        return
+    with TemporaryDirectory(prefix=".remove-", dir=variant.parent) as staging:
+        staged = Path(staging) / variant.name
+        if variant.exists():
+            variant.rename(staged)
+        try:
+            marker.touch(exist_ok=False)
+        except OSError:
+            if staged.exists():
+                staged.rename(variant)
+            raise
 
 
 def cache_path(source, file_info, display, size):
@@ -322,7 +373,7 @@ def cache_path(source, file_info, display, size):
         display, size,
     )
     digest = sha256(json.dumps(key).encode("utf-8")).hexdigest()
-    return CACHE / f"wallpaper-{digest}.bmp"
+    return variant_path(source, display) / digest / f"{source.stem}-{VARIANTS[display]}.bmp"
 
 
 def save_bitmap(image, output):
@@ -352,6 +403,8 @@ class PreviewChangedError(ValueError):
 def prepare_bitmap(source, display, size):
     display = normalize_display(display)
     try:
+        if display not in available_displays(source):
+            raise ValueError("该版本已删除")
         output = cache_path(source, source.stat(), display, size)
         if output.is_file():
             return output
@@ -451,13 +504,17 @@ def rotate_once(settings, selected=None, preview_bitmap=None):
         if selected:
             order = [selected.name]
         skipped = []
-        display = normalize_display(settings["display"])
+        preferred = normalize_display(settings["display"])
         size = screen_size()
         for name in order:
             path = paths[name]
             try:
+                available = available_displays(path)
+                if not available:
+                    raise SourceImageError("该图片的成品都已删除")
+                display = preferred if selected or preferred in available else available[0]
                 output = prepare_bitmap(path, display, size)
-            except SourceImageError as error:
+            except (SourceImageError, ValueError) as error:
                 skipped.append(f"{name}: {error}")
                 continue
             if preview_bitmap is not None and output != preview_bitmap:

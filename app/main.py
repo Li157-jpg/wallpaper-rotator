@@ -17,18 +17,19 @@ if vendor.is_dir() and Path(sys.executable).resolve().parent != bundled_runtime.
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import (QAbstractListModel, QEasingCurve, QEvent, QModelIndex, QPointF,
-                            QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal)
+                            QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
     QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionSpinBox,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )
 
-from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VERSION,
-                      PreviewChangedError, change_imports, configure_dpi, install_bundled_sample, load_json,
+from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
+                      PreviewChangedError, available_displays, change_imports, configure_dpi,
+                      delete_variant, install_bundled_sample, load_json,
                       normalize_display, open_frame, prepare_bitmap, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
 
@@ -39,6 +40,9 @@ QMainWindow, #workspace { background: #f4f6fa; }
 #header { border-bottom: 1px solid #e1e7f0; }
 #sidebar { border-right: 1px solid #e1e7f0; }
 #panel { border: 1px solid #e1e7f0; border-radius: 14px; }
+QScrollArea#variantPicker { background: #ffffff; border: 1px solid #cbd7e6; border-radius: 10px; }
+QToolButton#variantChoice { background: #f4f6fa; border: 1px solid #d8e1ee; border-radius: 8px; padding: 3px; }
+QToolButton#variantChoice:hover, QToolButton#variantChoice:checked { background: #e7effd; border-color: #2764c5; }
 #brand { font-size: 17px; font-weight: 700; }
 #title { font-size: 29px; font-weight: 700; }
 #section { font-size: 15px; font-weight: 600; }
@@ -157,6 +161,16 @@ def make_preview(path, applied):
 def make_wallpaper_preview(path, display, size):
     bitmap = prepare_bitmap(path, display, size)
     return make_preview(bitmap, True), bitmap
+
+
+def make_variant_choices(path, size):
+    choices = []
+    for display in available_displays(path):
+        bitmap = prepare_bitmap(path, display, size)
+        with Image.open(bitmap) as image:
+            thumbnail = ImageOps.contain(image, (340, 140), Image.Resampling.LANCZOS)
+            choices.append((display, bitmap.name, to_image(thumbnail)))
+    return choices
 
 
 def paint_triangle(painter, center, upwards=False, color="#3e5d87"):
@@ -392,7 +406,7 @@ class GalleryView(QListView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = self.viewport().width()
-        columns = max(1, width // 165)
+        columns = max(1, width // 165) if self.stars else 3
         card_width = max(1, (width - 12) // columns)
         self.setGridSize(QSize(card_width, round(card_width * .61) + 38))
 
@@ -402,11 +416,24 @@ class Window(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.settings = DEFAULTS | load_json(SETTINGS, {})
+        stored = load_json(SETTINGS, {})
+        if "display" in stored and stored["display"] not in DISPLAYS:
+            del stored["display"]
+            try:
+                save_json(SETTINGS, stored)
+            except OSError:
+                logging.exception("无法删除旧显示设置")
+        self.settings = DEFAULTS | stored
         self.settings.pop("folder", None)
         self.settings["display"] = normalize_display(self.settings["display"])
         self.current = load_json(STATE, {}).get("current")
         self.selected = None
+        self.selected_display = None
+        self.deleting = False
+        self.picker_source = None
+        self.picker_token = 0
+        self.picker_open = False
+        self.picker_progress = 0.0
         self.pending = False
         self.importing = False
         self.source_loading = False
@@ -429,6 +456,7 @@ class Window(QMainWindow):
         self.resize(1120, 750)
         self.setMinimumSize(760, 535)
         self.build()
+        QApplication.instance().installEventFilter(self)
         self.init_tray()
         self.thumbnail_retry = QTimer(self, interval=40, singleShot=True)
         self.thumbnail_retry.timeout.connect(self.gallery.viewport().update)
@@ -518,9 +546,6 @@ class Window(QMainWindow):
         self.count = label("", "muted")
         heading.addWidget(self.count)
         heading.addStretch()
-        self.preview_button = button("查看预览", self.open_compact_preview)
-        self.preview_button.hide()
-        heading.addWidget(self.preview_button)
         heading.addWidget(button("刷新", self.refresh_library))
         heading.addWidget(button("导入图片", lambda: self.show_page(1), accent=True))
         outer.addLayout(heading)
@@ -529,18 +554,19 @@ class Window(QMainWindow):
         self.library_content.setSpacing(14)
         self.model = GalleryModel(self)
         self.gallery = self.make_gallery(self.model)
-        self.gallery.selectionModel().currentChanged.connect(self.select_path)
+        self.gallery.clicked.connect(self.open_picker)
+        self.gallery.activated.connect(self.open_picker)
+        self.gallery.verticalScrollBar().valueChanged.connect(self.position_picker)
         self.empty = label("壁纸库为空。点击「导入图片」选择要加入的图片。", "muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.gallery_stack = QStackedWidget()
         self.gallery_stack.addWidget(self.gallery)
         self.gallery_stack.addWidget(self.empty)
-        self.library_content.addWidget(self.gallery_stack, 1)
+        self.gallery_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.library_content.addWidget(self.gallery_stack, 2)
 
         self.panel = QFrame(objectName="panel")
-        self.panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self.panel.setMinimumWidth(235)
-        self.panel.setMaximumWidth(320)
+        self.panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         detail = layout_for(self.panel, QVBoxLayout, (14, 14, 14, 14), 10)
         self.detail_title = label("当前壁纸", "section")
         detail.addWidget(self.detail_title)
@@ -559,13 +585,17 @@ class Window(QMainWindow):
         detail.addWidget(self.apply_button)
         detail.addWidget(button("查看当前壁纸", self.show_current))
         detail.addStretch()
-        self.library_content.addWidget(self.panel, 0)
+        self.library_content.addWidget(self.panel, 1)
         outer.addLayout(self.library_content, 1)
-        self.preview_dialog = QDialog(self)
-        self.preview_dialog.setWindowTitle("壁纸预览")
-        self.preview_dialog.setMinimumWidth(310)
-        self.dialog_content = layout_for(self.preview_dialog, QVBoxLayout, (12, 12, 12, 12))
-        self.compact = False
+        self.picker = QScrollArea(self.centralWidget())
+        self.picker.setObjectName("variantPicker")
+        self.picker.setWidgetResizable(True)
+        self.picker.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.picker.hide()
+        self.picker_motion = QVariantAnimation(self, duration=300)
+        self.picker_motion.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.picker_motion.valueChanged.connect(self.animate_picker)
+        self.picker_motion.finished.connect(self.finish_picker_motion)
         return page
 
     def make_gallery(self, model):
@@ -578,6 +608,7 @@ class Window(QMainWindow):
         view.setLayoutMode(QListView.LayoutMode.Batched)
         view.setGridSize(QSize(178, 143))
         view.setUniformItemSizes(True)
+        view.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
         return view
 
     def build_import(self):
@@ -637,7 +668,7 @@ class Window(QMainWindow):
         panel.setMaximumWidth(560)
         fields = layout_for(panel, QVBoxLayout, (20, 18, 20, 18), 9)
         for title, key, choices in (("轮换方式", "mode", MODES),
-                                    ("显示方式", "display", DISPLAYS)):
+                                    ("默认显示方式", "display", DISPLAYS)):
             fields.addSpacing(7)
             fields.addWidget(label(title, "section"))
             dropdown = SettingsDropdown(title, choices, self.settings[key])
@@ -653,7 +684,7 @@ class Window(QMainWindow):
         interval.setKeyboardTracking(False)
         interval.valueChanged.connect(lambda value: self.set_option("minutes", value))
         fields.addWidget(interval)
-        hint = label("壁纸等比例居中并保留整张图。剩余区域可留白、用边缘渐变或模糊填充。", "muted")
+        hint = label("默认显示方式用于轮换。手动应用时可在壁纸库选择 A 或 B。", "muted")
         hint.setWordWrap(True)
         fields.addWidget(hint)
         online_row = QHBoxLayout()
@@ -664,6 +695,14 @@ class Window(QMainWindow):
         self.online_switch.toggled.connect(self.set_online_enabled)
         online_row.addWidget(self.online_switch)
         fields.addLayout(online_row)
+        fields.addSpacing(7)
+        fields.addWidget(label("点击关闭按钮时", "section"))
+        close_choices = ("收进系统托盘", "直接退出")
+        close_behavior = SettingsDropdown("关闭按钮行为", close_choices,
+                                          close_choices[not self.settings["close_to_tray"]])
+        close_behavior.value_changed.connect(
+            lambda value: self.set_option("close_to_tray", value == close_choices[0]))
+        fields.addWidget(close_behavior)
         form_layout.addWidget(panel)
         form_layout.addStretch()
         scroll.setWidget(form)
@@ -696,32 +735,22 @@ class Window(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if hasattr(self, "tray") and self.isMinimized() and self.tray.isVisible():
-            QTimer.singleShot(0, self.hide_if_minimized)
-
-    def hide_if_minimized(self):
-        if self.isMinimized():
-            self.preview_dialog.hide()
-            self.source_dialog.hide()
-            self.hide()
-
     def closeEvent(self, event):
         if self.closing:
             event.accept()
             return
         event.ignore()
-        self.preview_dialog.hide()
         self.source_dialog.hide()
-        if self.tray.isVisible():
+        if not self.settings["close_to_tray"]:
+            QTimer.singleShot(0, self.request_exit)
+        elif self.tray.isVisible():
             self.hide()
         else:
             self.showMinimized()
 
     def request_exit(self):
         self.closing = True
-        if not self.pending and not self.importing:
+        if not self.pending and not self.importing and not self.deleting:
             self.finish_exit()
 
     def finish_exit(self):
@@ -732,6 +761,8 @@ class Window(QMainWindow):
         QApplication.instance().quit()
 
     def show_page(self, page):
+        if page != 0:
+            self.close_picker()
         self.pages.setCurrentIndex(page)
         for index, (item, _, _) in enumerate(self.nav):
             item.setChecked(index == page)
@@ -827,8 +858,7 @@ class Window(QMainWindow):
         self.update_import_button()
         self.report("正在移出壁纸库…" if remove else "正在导入并生成壁纸成品…")
         self.submit(self.rotation_worker, "import", remove, change_imports,
-                    self.settings["import_folder"], paths, self.source_model.paths,
-                    self.settings["display"], remove)
+                    self.settings["import_folder"], paths, self.source_model.paths, remove)
 
     def show_source_preview(self, index):
         if not index.isValid() or self.closing:
@@ -842,6 +872,7 @@ class Window(QMainWindow):
         self.submit(self.image_worker, "source_preview", self.source_preview, make_preview, path, False)
 
     def refresh_library(self):
+        self.close_picker()
         try:
             paths = scan_library()
         except OSError as error:
@@ -859,8 +890,10 @@ class Window(QMainWindow):
         return Path(self.current["original"]) if self.current else None
 
     def show_current(self):
-        self.gallery.setCurrentIndex(QModelIndex())
+        if not self.picker_open:
+            self.gallery.setCurrentIndex(QModelIndex())
         self.selected = None
+        self.selected_display = None
         self.preview_request = None
         self.preview_bitmap = None
         path = self.current_path()
@@ -870,7 +903,8 @@ class Window(QMainWindow):
         self.apply_button.setEnabled(False)
         bitmap = Path(self.current["bitmap"]) if path else None
         if bitmap and not bitmap.is_file():
-            moved = CACHE / bitmap.name
+            match = next((parent for parent in bitmap.parents if parent.name == "cache"), None)
+            moved = CACHE / (bitmap.relative_to(match) if match else bitmap.name)
             if moved.is_file():
                 bitmap = moved
         if bitmap and bitmap.is_file():
@@ -881,39 +915,147 @@ class Window(QMainWindow):
             self.preview.clear()
             self.preview.setText("尚未应用壁纸" if not path else "预览缓存不可用")
 
-    def select_path(self, index, previous):
-        if not index.isValid():
+    def open_picker(self, index):
+        if not index.isValid() or self.closing:
             return
-        self.selected = index.data(GalleryModel.PathRole)
+        source = index.data(GalleryModel.PathRole)
+        if self.picker_open and self.picker_source == source:
+            self.close_picker()
+            return
+        if self.selected != source:
+            self.selected = None
+            self.selected_display = None
+            self.preview_request = None
+            self.preview_bitmap = None
+            self.preview_pixmap = None
+            self.preview_token += 1
+            self.detail_title.setText("壁纸效果预览")
+            self.filename.setText(source.name)
+            self.current_label.clear()
+            self.preview.clear()
+            self.preview.setText("选择 A 或 B 查看效果")
+            self.apply_button.setEnabled(False)
+        self.picker_source = source
+        self.gallery.setCurrentIndex(index)
+        self.picker_open = True
+        rect = self.gallery.visualRect(index)
+        anchor = self.gallery.viewport().mapTo(self.centralWidget(), rect.bottomLeft())
+        if self.centralWidget().height() - anchor.y() < 165:
+            self.gallery.setViewportMargins(0, 0, 0, 170)
+            self.gallery.scrollTo(index, QListView.ScrollHint.PositionAtTop)
+        self.load_picker()
+        self.picker.show()
+        self.picker.raise_()
+        self.move_picker_to(1.0)
+
+    def load_picker(self):
+        self.picker_token += 1
+        self.build_picker([], message="正在生成成品…")
+        self.submit(self.rotation_worker, "picker", self.picker_token,
+                    make_variant_choices, self.picker_source, screen_size())
+
+    def build_picker(self, choices, message="没有可用的成品壁纸"):
+        content = QWidget()
+        layout = layout_for(content, QVBoxLayout, (5, 5, 5, 5), 5)
+        if not choices:
+            layout.addWidget(label(message, "muted"))
+        for display, name, image in choices:
+            choice = QToolButton(objectName="variantChoice")
+            choice.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            choice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            width = max(35, self.picker.width() - 34)
+            choice.setIconSize(QSize(width, max(28, min(120, width * 9 // 16))))
+            choice.setIcon(QIcon(QPixmap.fromImage(image)))
+            choice.setText(f"{VARIANTS[display]} · {display.split(' + ')[-1]}")
+            choice.setToolTip(name)
+            source = self.picker_source
+            choice.clicked.connect(lambda checked=False, value=display, caption=name:
+                                   self.select_variant(value, caption))
+            layout.addWidget(choice)
+            trash = QToolButton()
+            trash.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+            trash.setToolTip(f"删除 {name}")
+            trash.setAccessibleName(f"删除 {name}")
+            trash.clicked.connect(lambda checked=False, path=source, value=display:
+                                  self.remove_variant(path, value))
+            layout.addWidget(trash, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.picker.setWidget(content)
+        self.position_picker()
+
+    def select_variant(self, display, name):
+        self.selected = self.picker_source
+        self.selected_display = display
         self.detail_title.setText("壁纸效果预览")
-        self.filename.setText(self.selected.name)
-        self.current_label.setText("正在使用" if self.selected == self.current_path()
+        self.filename.setText(name)
+        self.current_label.setText("正在使用" if self.selected == self.current_path() and
+                                   self.current["display"] == display
                                    else "预览不会更改桌面壁纸。")
         self.request_selected_preview()
-        self.open_compact_preview()
 
-    def open_compact_preview(self):
-        if self.compact and self.isVisible():
-            self.preview_dialog.show()
-            self.paint_preview()
-
-    def arrange_preview(self):
-        compact = self.width() < 880
-        if compact == self.compact:
+    def remove_variant(self, source, display):
+        if self.deleting or self.closing:
             return
-        self.compact = compact
-        self.preview_button.setVisible(compact)
-        if compact:
-            self.dialog_content.addWidget(self.panel)
-        else:
-            self.preview_dialog.hide()
-            self.library_content.addWidget(self.panel)
-        self.panel.show()
+        self.deleting = True
+        self.apply_button.setEnabled(False)
+        self.submit(self.rotation_worker, "variant_delete", (source, display),
+                    delete_variant, source, display)
+
+    def position_picker(self, *_):
+        if not self.picker_source:
+            return
+        row = self.model.rows.get(self.picker_source)
+        if row is None:
+            return
+        rect = self.gallery.visualRect(self.model.index(row))
+        anchor = self.gallery.viewport().mapTo(self.centralWidget(), rect.bottomLeft())
+        width = max(1, rect.width() - 8)
+        icon_width = max(35, width - 34)
+        icon_size = QSize(icon_width, max(28, min(120, icon_width * 9 // 16)))
+        for choice in self.picker.widget().findChildren(QToolButton, "variantChoice"):
+            if choice.iconSize() != icon_size:
+                choice.setIconSize(icon_size)
+        height = min(self.picker.widget().sizeHint().height() + 4,
+                     max(0, self.centralWidget().height() - anchor.y() - 4))
+        self.picker.setGeometry(anchor.x() + 4, anchor.y() + 1,
+                                width, round(height * self.picker_progress))
+
+    def animate_picker(self, progress):
+        self.picker_progress = progress
+        self.position_picker()
+
+    def move_picker_to(self, target):
+        self.picker_motion.stop()
+        self.picker_motion.setStartValue(self.picker_progress)
+        self.picker_motion.setEndValue(target)
+        self.picker_motion.start()
+
+    def close_picker(self):
+        if self.picker_open:
+            self.picker_open = False
+            self.move_picker_to(0.0)
+
+    def finish_picker_motion(self):
+        if not self.picker_open:
+            self.picker.hide()
+            self.picker_source = None
+            self.gallery.setViewportMargins(0, 0, 0, 0)
+
+    def eventFilter(self, watched, event):
+        if (getattr(self, "picker_open", False) and event.type() == QEvent.Type.MouseButtonPress
+                and isinstance(watched, QWidget)):
+            inside = any(watched is area or area.isAncestorOf(watched)
+                         for area in (self.picker, self.panel))
+            same_card = (watched is self.gallery.viewport() and
+                         self.gallery.indexAt(event.position().toPoint()).data(GalleryModel.PathRole)
+                         == self.picker_source)
+            if not inside and not same_card:
+                self.close_picker()
+        return super().eventFilter(watched, event)
 
     def request_selected_preview(self, force=False):
-        if self.selected is None or self.closing:
+        if self.selected is None or self.selected_display is None or self.closing:
             return False
-        request = (self.selected, self.settings["display"], screen_size())
+        request = (self.selected, self.selected_display, screen_size())
         if not force and request == self.preview_request:
             return False
         self.preview_request = request
@@ -932,9 +1074,9 @@ class Window(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "preview_dialog"):
-            self.arrange_preview()
+        if hasattr(self, "preview"):
             self.paint_preview()
+            QTimer.singleShot(0, self.position_picker)
 
     def paint_preview(self):
         if self.preview_pixmap:
@@ -957,6 +1099,29 @@ class Window(QMainWindow):
         future.add_done_callback(lambda completed: self.completed.emit(kind, key, completed))
 
     def on_completed(self, kind, key, future):
+        if kind == "picker":
+            if key == self.picker_token and self.picker_open:
+                try:
+                    self.build_picker(future.result())
+                except Exception as error:
+                    self.build_picker([], message="无法读取成品")
+                    self.report(str(error))
+            return
+        if kind == "variant_delete":
+            self.deleting = False
+            try:
+                future.result()
+                if (self.selected, self.selected_display) == key:
+                    self.show_current()
+                if self.picker_open and self.picker_source == key[0]:
+                    self.load_picker()
+                self.report(f"已删除成品 {VARIANTS[key[1]]}")
+            except Exception as error:
+                self.report(str(error))
+            self.apply_button.setEnabled(self.preview_bitmap is not None and not self.pending)
+            if self.closing and not self.pending and not self.importing:
+                self.finish_exit()
+            return
         if kind == "source_scan":
             if key != self.source_scan:
                 return
@@ -997,7 +1162,7 @@ class Window(QMainWindow):
             except Exception as error:
                 self.report(f"更新壁纸库失败：{error}")
             self.update_import_button()
-            if self.closing and not self.pending:
+            if self.closing and not self.pending and not self.deleting:
                 self.finish_exit()
             return
         if kind == "thumbnail":
@@ -1021,7 +1186,8 @@ class Window(QMainWindow):
                         image, self.preview_bitmap = image
                     self.preview_pixmap = QPixmap.fromImage(image)
                     self.paint_preview()
-                    self.apply_button.setEnabled(self.preview_bitmap is not None and not self.pending)
+                    self.apply_button.setEnabled(
+                        self.preview_bitmap is not None and not self.pending and not self.deleting)
                 except Exception as error:
                     self.preview.setText("无法预览此图片")
                     self.report(str(error))
@@ -1043,13 +1209,13 @@ class Window(QMainWindow):
             self.report(str(error))
         except Exception as error:
             self.report(str(error))
-        if self.closing and not self.importing:
+        if self.closing and not self.importing and not self.deleting:
             self.finish_exit()
         else:
             self.reset_deadline()
 
     def apply_selection(self):
-        if self.selected and not self.request_selected_preview() and self.preview_bitmap:
+        if self.selected and not self.deleting and not self.request_selected_preview() and self.preview_bitmap:
             self.change(selected=self.selected, preview_bitmap=self.preview_bitmap)
 
     def change(self, checked=False, selected=None, preview_bitmap=None):
@@ -1064,7 +1230,10 @@ class Window(QMainWindow):
         self.deadline = None
         self.next_button.setEnabled(False)
         self.apply_button.setEnabled(False)
-        self.submit(self.rotation_worker, "rotation", None, rotate_once, self.settings.copy(),
+        settings = self.settings.copy()
+        if selected and self.selected_display:
+            settings["display"] = self.selected_display
+        self.submit(self.rotation_worker, "rotation", None, rotate_once, settings,
                     selected, preview_bitmap)
         self.tick()
 
