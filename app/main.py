@@ -11,7 +11,8 @@ from pathlib import Path
 from instance import SingleInstance
 
 vendor = Path(__file__).parent / "vendor"
-if vendor.is_dir():
+bundled_runtime = vendor.parent.parent / "runtime"
+if vendor.is_dir() and Path(sys.executable).resolve().parent != bundled_runtime.resolve():
     sys.path.insert(0, str(vendor))
 
 from PIL import Image, ImageOps

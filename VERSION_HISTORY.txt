@@ -1,5 +1,12 @@
 壁纸轮换器版本历史
 
+V0.23 | 2026-12-02
+新增
+- SetupRuntime.exe 自动下载并安装 Windows x64 嵌入式 Python、Pillow、PySide6 和 Shiboken。运行环境安装在本地 runtime 目录。
+
+修复
+- 启动器找不到 Python 时提示运行 SetupRuntime.exe。
+
 V0.22 | 2026-12-02
 变更
 - 任务栏和 EXE 使用 Lucide Images 相册图标。

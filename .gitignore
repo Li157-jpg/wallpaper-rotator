@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 /app/vendor/
 /runtime/
+/.runtime-setup-*/
 /.venv/
 /.env
 *.log

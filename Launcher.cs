@@ -7,7 +7,7 @@ using System.Windows.Forms;
 
 internal static class Launcher
 {
-    private const string Title = "壁纸轮换器 V0.22";
+    private const string Title = "壁纸轮换器 V0.23";
     private const string MutexName = @"Local\WallpaperRotator.Application";
     private const string ActivateName = @"Local\WallpaperRotator.Activate";
 
@@ -89,8 +89,15 @@ internal static class Launcher
                 // A healthy GUI remains running; report immediate startup failures.
                 if (process.WaitForExit(1200) && process.ExitCode != 0)
                     throw new InvalidOperationException(
-                        "Python 程序启动失败。请先按 README 安装依赖：py -m pip install -r requirements.txt");
+                        "Python 程序启动失败。请先运行同目录的 SetupRuntime.exe 安装或检查运行环境。");
             }
+        }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            string detail = error.NativeErrorCode == 2
+                ? "找不到 Python。请先双击同目录的 SetupRuntime.exe 安装运行环境。"
+                : error.Message;
+            MessageBox.Show(detail, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         catch (Exception error)
         {
