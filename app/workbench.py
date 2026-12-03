@@ -4,13 +4,13 @@ from PIL import Image
 from PySide6.QtCore import QEvent, QRectF, Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QImage, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGridLayout,
+    QFrame, QGraphicsPathItem, QGraphicsPixmapItem, QGridLayout,
     QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 import pyqtgraph as pg
 
-from image_tools.crop import CropBox, canvas_bounds, constrain_box, crop_image, open_image
+from image_tools.crop import CropBox, constrain_box, crop_image, open_image
 from image_tools.export import save_versioned
 
 
@@ -44,9 +44,6 @@ class CropCanvas(pg.GraphicsView):
                                invertY=True)
         self.setCentralItem(self.view)
         self.view.disableAutoRange()
-        self.paper = QGraphicsRectItem()
-        self.paper.setPen(QPen(Qt.PenStyle.NoPen))
-        self.paper.setBrush(QColor("white"))
         self.image = QGraphicsPixmapItem()
         self.image.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.mask = QGraphicsPathItem()
@@ -57,7 +54,7 @@ class CropCanvas(pg.GraphicsView):
                               hoverPen=pg.mkPen("#2764c5", width=2),
                               handlePen=pg.mkPen("#2764c5"),
                               handleHoverPen=pg.mkPen("#174da4"))
-        for layer, item in enumerate((self.paper, self.image, self.mask, self.roi)):
+        for layer, item in enumerate((self.image, self.mask, self.roi)):
             self.view.addItem(item)
             item.setZValue(layer)
         self.ratio_locked = False
@@ -88,7 +85,7 @@ class CropCanvas(pg.GraphicsView):
 
     def set_image(self, preview, size):
         self.image_size = size
-        bounds = QRectF(*canvas_bounds(size))
+        bounds = QRectF(0, 0, *size)
         self.image.setPixmap(QPixmap.fromImage(preview))
         self.image.setTransform(QTransform.fromScale(size[0] / preview.width(),
                                                       size[1] / preview.height()))
@@ -119,7 +116,6 @@ class CropCanvas(pg.GraphicsView):
         crop = QRectF(box.x, box.y, box.width, box.height)
         keep = QPainterPath()
         keep.addRect(crop)
-        self.paper.setRect(crop)
         self.mask.setPath(path.subtracted(keep))
 
     def roi_changed(self):
@@ -208,14 +204,6 @@ class Workbench(QWidget):
         self.ratio = None
         for button in self.presets.values():
             button.setChecked(False)
-        left, top, limit, _ = canvas_bounds(size)
-        for key, field in self.inputs.items():
-            with QSignalBlocker(field):
-                if key in ("width", "height"):
-                    field.setRange(1, limit)
-                else:
-                    start = left if key == "x" else top
-                    field.setRange(start, start + limit - 1)
         self.update_box(CropBox(0, 0, *size))
         self.message.clear()
         self.set_controls(True)
@@ -246,6 +234,12 @@ class Workbench(QWidget):
         self.sync_fields(box)
 
     def sync_fields(self, box):
+        width, height = self.canvas.image_size
         for key, field in self.inputs.items():
             with QSignalBlocker(field):
+                low, high = {
+                    "width": (1, width), "height": (1, height),
+                    "x": (0, width - box.width), "y": (0, height - box.height),
+                }[key]
+                field.setRange(low, high)
                 field.setValue(getattr(box, key))

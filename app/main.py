@@ -19,28 +19,30 @@ if vendor.is_dir() and Path(sys.executable).resolve().parent != bundled_runtime.
 from PIL import Image, ImageOps
 from PySide6.QtCore import (QAbstractListModel, QByteArray, QEasingCurve, QEvent,
                             QItemSelectionModel, QModelIndex, QPointF, QPropertyAnimation,
-                            QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import (QAction, QColor, QIcon, QImage, QPainter, QPainterPath,
+                            QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QListWidget,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
+    QMainWindow, QMenu, QPushButton, QSizePolicy, QSpinBox,
     QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionSpinBox,
     QRubberBand, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )
 
-from rotation import (CACHE, DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
+from rotation import (DATA, DEFAULTS, DISPLAYS, FORMATS, MODES, SETTINGS, STATE, VARIANTS, VERSION,
                       PreviewChangedError, cached_bitmap, change_imports, configure_dpi,
-                      delete_variant, install_bundled_sample, library_origin, load_json, marked_sources,
+                      delete_variant, install_bundled_sample, library_origin, load_json, locate_current_bitmap,
+                      marked_sources,
                       normalize_display, open_frame, prepare_bitmap, regenerate_variant,
                       remove_selection, rotate_once, save_json,
                       scan_import_folder, scan_library, screen_size)
+from messages import show_message
 from workbench import Workbench, export_crop, load_crop_source
 
 STYLESHEET = """
 QWidget { color: #15253a; font-family: 'Microsoft YaHei UI','Segoe UI'; font-size: 13px; }
-QMainWindow, #workspace { background: #f4f6fa; }
+QMainWindow, #workspace, QDialog#appMessage { background: #f4f6fa; }
 #header, #sidebar, #panel { background: #ffffff; }
 #header { border-bottom: 1px solid #e1e7f0; }
 #sidebar { border-right: 1px solid #e1e7f0; }
@@ -747,6 +749,8 @@ class Window(QMainWindow):
         self.library_content.setSpacing(14)
         self.model = GalleryModel(self)
         self.gallery = self.make_gallery(self.model)
+        self.gallery.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.gallery.customContextMenuRequested.connect(self.show_gallery_menu)
         self.gallery.clicked.connect(self.open_picker)
         self.gallery.activated.connect(self.open_picker)
         self.gallery.trash_clicked.connect(lambda path: self.submit_delete([path], []))
@@ -1133,11 +1137,8 @@ class Window(QMainWindow):
         self.current_label.setText("已应用到桌面" if path else "选择一张图片进行预览。")
         self.apply_button.setEnabled(False)
         bitmap = Path(self.current["bitmap"]) if path else None
-        if bitmap and not bitmap.is_file():
-            match = next((parent for parent in bitmap.parents if parent.name == "cache"), None)
-            moved = CACHE / (bitmap.relative_to(match) if match else bitmap.name)
-            if moved.is_file():
-                bitmap = moved
+        if bitmap:
+            bitmap = locate_current_bitmap(path, bitmap)
         if bitmap and bitmap.is_file():
             self.begin_preview("preview", self.image_worker, make_preview, bitmap, True)
         else:
@@ -1145,6 +1146,27 @@ class Window(QMainWindow):
             self.preview_pixmap = None
             self.preview.clear()
             self.preview.setText("尚未应用壁纸" if not path else "预览缓存不可用")
+
+    def show_gallery_menu(self, pos):
+        index = self.gallery.indexAt(pos)
+        if index.isValid():
+            self.show_source_menu(index.data(GalleryModel.PathRole),
+                                  self.gallery.viewport().mapToGlobal(pos))
+
+    def show_source_menu(self, library_path, position):
+        source = library_origin(library_path)
+        menu = QMenu(self)
+        label = "打开源文件所在的文件夹"
+        action = menu.addAction(label if source else f"{label}（来源不可用）")
+        action.setEnabled(source is not None)
+        chosen = menu.exec(position)
+        menu.deleteLater()
+        if source is None or chosen != action:
+            return
+        directory = source.parent
+        if not directory.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+            show_message(self, "无法打开源文件夹", "源文件夹已移动或无法访问。",
+                         details=str(directory))
 
     def open_picker(self, index):
         if not index.isValid() or self.closing:
@@ -1215,6 +1237,10 @@ class Window(QMainWindow):
                 choice.clicked.connect(lambda checked=False, path=source, value=display:
                                        self.generate_variant(path, value))
             else:
+                choice.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                choice.customContextMenuRequested.connect(
+                    lambda pos, card=choice, path=source:
+                        self.show_source_menu(path, card.mapToGlobal(pos)))
                 choice.setIcon(QIcon(QPixmap.fromImage(image)))
                 choice.setText(title)
                 choice.clicked.connect(lambda checked, value=display, caption=name:
@@ -1275,6 +1301,10 @@ class Window(QMainWindow):
     def remove_variant(self, source, display):
         if self.deleting or self.closing:
             return
+        variant = VARIANTS[display]
+        if not show_message(self, "删除成品壁纸", f"删除「{source.name}」的成品 {variant}？",
+                            confirm_delete=True):
+            return
         self.deleting = True
         self.update_delete_button()
         self.apply_button.setEnabled(False)
@@ -1323,6 +1353,13 @@ class Window(QMainWindow):
     def submit_delete(self, originals, variants):
         originals = [path for path in originals if path != self.bundled_sample]
         if self.deleting or self.closing or self.importing or not (originals or variants):
+            return
+        original_set = set(originals)
+        variant_set = {(source, display) for source, display in variants if source not in original_set}
+        if not show_message(self, "删除所选壁纸",
+                            f"将移出 {len(original_set)} 张库内原图及其成品，"
+                            f"另删除 {len(variant_set)} 张单独选中的成品。源文件会保留。",
+                            confirm_delete=True):
             return
         self.deleting = True
         self.update_delete_button()
@@ -1460,11 +1497,13 @@ class Window(QMainWindow):
             except PermissionError:
                 self.workbench.origin = None
                 if not self.closing:
-                    QMessageBox.warning(self, "工作台", "来源目录不可写。再点「完成」可选择其他目录。")
+                    show_message(self, "来源目录不可写", "再点「完成」可选择其他目录。")
             except Exception as error:
                 self.workbench.message.setText(str(error))
                 if not self.closing:
-                    QMessageBox.warning(self, "工作台", str(error))
+                    show_message(self, "无法保存裁剪结果", str(error) if len(str(error)) <= 120 else
+                                 "保存时出错。可以展开详情查看原因。",
+                                 details=str(error) if len(str(error)) > 120 else "")
             if self.closing and not self.pending and not self.importing and not self.deleting:
                 self.finish_exit()
             return
@@ -1695,7 +1734,7 @@ def run_window(instance):
         return app.exec()
     except Exception as error:
         logging.exception("应用启动失败")
-        QMessageBox.critical(None, f"壁纸轮换器 {VERSION}", str(error))
+        show_message(None, f"壁纸轮换器 {VERSION}", "应用启动失败。", details=str(error))
         return 1
 
 

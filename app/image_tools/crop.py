@@ -16,33 +16,25 @@ def open_image(path):
         return ImageOps.exif_transpose(source).convert("RGBA")
 
 
-def canvas_bounds(size):
-    width, height = size
-    limit = max(size)
-    return -((limit - width) // 2), -((limit - height) // 2), limit, limit
-
-
 def constrain_box(box, size, ratio=None, by_height=False):
-    """Clamp to the centered square while allowing white padding outside the image."""
-    left, top, limit, _ = canvas_bounds(size)
-    width = max(1, min(limit, box.width))
-    height = max(1, min(limit, box.height))
+    image_width, image_height = size
+    width = max(1, min(image_width, box.width))
+    height = max(1, min(image_height, box.height))
     if ratio:
-        width = height * ratio if by_height else width
-        width = max(1, round(min(limit, limit * ratio, width)))
-        height = max(1, min(limit, round(width / ratio)))
-    x = max(left, min(left + limit - width, box.x))
-    y = max(top, min(top + limit - height, box.y))
+        requested = height * ratio if by_height else width
+        exact_width = min(image_width, image_height * ratio, requested)
+        width = max(1, round(exact_width))
+        height = max(1, min(image_height, round(exact_width / ratio)))
+    x = max(0, min(image_width - width, box.x))
+    y = max(0, min(image_height - height, box.y))
     return CropBox(x, y, width, height)
 
 
 def crop_image(path, box):
     image = open_image(path)
-    if min(box.width, box.height) < 1 or max(box.width, box.height) > max(image.size):
-        raise ValueError("裁剪框的宽和高必须在原图最长边范围内")
-    result = Image.new("RGBA", (box.width, box.height), "white")
-    area = (max(0, box.x), max(0, box.y),
-            min(image.width, box.x + box.width), min(image.height, box.y + box.height))
-    if area[0] < area[2] and area[1] < area[3]:
-        result.alpha_composite(image.crop(area), (area[0] - box.x, area[1] - box.y))
+    if constrain_box(box, image.size) != box:
+        raise ValueError("裁剪框必须完整位于原图内")
+    crop = image.crop((box.x, box.y, box.x + box.width, box.y + box.height))
+    result = Image.new("RGBA", crop.size, "white")
+    result.alpha_composite(crop)
     return result.convert("RGB")

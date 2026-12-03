@@ -11,14 +11,16 @@ from ctypes import wintypes
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.28"
+VERSION = "V0.29"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"
 LIBRARY = DATA / "library"
+_CACHE_MIGRATION = Lock()
 CACHE = Path(__file__).resolve().parents[1] / "cache"
 BUNDLED_SAMPLE = CACHE.parent / "assets" / "sample.jpg"
 # Bump this when the rendered pixels change, including changes to the blur algorithm.
@@ -369,14 +371,48 @@ def render(frame, display, size):
     return base.convert("RGB")
 
 
-def cache_group(source):
+def cache_group_paths(source):
     if source.is_symlink() or source.resolve().parent != LIBRARY.resolve():
         raise ValueError("所选文件不在壁纸库中")
     digest = sha256(os.path.normcase(str(source.resolve())).encode("utf-8")).hexdigest()
-    group = CACHE / digest
-    if group.resolve().parent != CACHE.resolve() or group.is_symlink():
-        raise ValueError("成品目录无效")
+    name = source.name
+    if len(name.encode("utf-16-le")) > 160:
+        # The full digest disambiguates names whose readable prefix must be shortened.
+        stem = source.stem.encode("utf-16-le")[:120].decode("utf-16-le", errors="ignore")
+        name = stem + source.suffix[:12]
+        identifier = digest
+    else:
+        identifier = digest[:8]
+    return CACHE / f"{name}__{identifier}", CACHE / digest
+
+
+def cache_group(source):
+    group, legacy = cache_group_paths(source)
+    for path in (group, legacy):
+        if path.resolve().parent != CACHE.resolve() or path.is_symlink():
+            raise ValueError("成品目录无效")
+    with _CACHE_MIGRATION:
+        if legacy.is_dir() and not group.exists():
+            # Keep the directory, bitmap names and removal markers together.
+            stage_removal(legacy, group)
     return group
+
+
+def locate_current_bitmap(source, bitmap):
+    if bitmap.is_file():
+        return bitmap
+    match = next((parent for parent in bitmap.parents if parent.name == "cache"), None)
+    relative = bitmap.relative_to(match) if match else Path(bitmap.name)
+    moved = CACHE / relative
+    if moved.is_file():
+        return moved
+    try:
+        group, legacy = cache_group_paths(source)
+    except ValueError:
+        return bitmap
+    if relative.parts[0] == legacy.name:
+        return group.joinpath(*relative.parts[1:])
+    return bitmap
 
 
 def variant_path(source, display):
