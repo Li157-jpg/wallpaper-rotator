@@ -15,7 +15,7 @@ from threading import Lock
 
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-VERSION = "V0.29"
+VERSION = "V0.30"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WallpaperRotator"
 SETTINGS = DATA / "settings.json"
 STATE = DATA / "state.json"

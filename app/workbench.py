@@ -29,6 +29,47 @@ def export_crop(source, box, original_name, directory):
     return save_versioned(crop_image(source, box), original_name, directory)
 
 
+class BoundedCropROI(pg.RectROI):
+    """Keep a dragged corner moving along the image boundary."""
+
+    def movePoint(self, handle, pos, modifiers=None, finish=True, coords="parent"):
+        corner = self.handles[self.indexOfHandle(handle)]
+        bounds = self.maxBounds
+        if corner["type"] != "s" or bounds is None:
+            return super().movePoint(handle, pos, modifiers, finish, coords)
+
+        cursor = self.mapSceneToParent(pos) if coords == "scene" else pos
+        size = self.size()
+        anchor = self.mapToParent(corner["center"] * size)
+        right, bottom = (coordinate == 1 for coordinate in corner["pos"])
+        width = cursor.x() - anchor.x() if right else anchor.x() - cursor.x()
+        height = cursor.y() - anchor.y() if bottom else anchor.y() - cursor.y()
+        max_width = bounds.right() - anchor.x() if right else anchor.x() - bounds.left()
+        max_height = bounds.bottom() - anchor.y() if bottom else anchor.y() - bounds.top()
+
+        modifiers = modifiers or Qt.KeyboardModifier.NoModifier
+        if modifiers & Qt.KeyboardModifier.ControlModifier:
+            width, height = round(width), round(height)
+
+        if corner["lockAspect"] or modifiers & Qt.KeyboardModifier.AltModifier:
+            # Project onto the corner's resize direction, then limit one shared scale.
+            original_width, original_height = size.x(), size.y()
+            scale = ((width * original_width + height * original_height)
+                     / (original_width ** 2 + original_height ** 2))
+            maximum = min(max_width / original_width, max_height / original_height)
+            minimum = min(maximum, 1 / min(original_width, original_height))
+            scale = max(minimum, min(maximum, scale))
+            width, height = original_width * scale, original_height * scale
+        else:
+            width = min(max_width, max(1, width))
+            height = min(max_height, max(1, height))
+
+        x = anchor.x() if right else anchor.x() - width
+        y = anchor.y() if bottom else anchor.y() - height
+        self.setPos((x, y), update=False)
+        self.setSize((width, height), finish=finish)
+
+
 class CropCanvas(pg.GraphicsView):
     changed = Signal(object)
 
@@ -49,7 +90,7 @@ class CropCanvas(pg.GraphicsView):
         self.mask = QGraphicsPathItem()
         self.mask.setPen(QPen(Qt.PenStyle.NoPen))
         self.mask.setBrush(QColor(15, 22, 35, 110))
-        self.roi = pg.RectROI((0, 0), (1, 1), rotatable=False,
+        self.roi = BoundedCropROI((0, 0), (1, 1), rotatable=False,
                               pen=pg.mkPen("#2764c5", width=2),
                               hoverPen=pg.mkPen("#2764c5", width=2),
                               handlePen=pg.mkPen("#2764c5"),
